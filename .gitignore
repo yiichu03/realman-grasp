@@ -1,0 +1,4 @@
+01ckpt/
+my_urdf/rm_models/
+checkpoints/sam_vit_h_4b8939.pth
+*sam_vit_h_4b8939.pth

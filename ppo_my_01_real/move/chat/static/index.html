@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>双臂机器人控制系统</title>
+    <style>
+        :root {
+            --primary-color: #2196F3;
+            --background: #f5f5f5;
+            --card-bg: #ffffff;
+        }
+
+        body {
+            font-family: "Helvetica Neue", Arial, sans-serif;
+            margin: 0;
+            padding: 20px;
+            background-color: var(--background);
+        }
+
+        .container {
+            max-width: 800px;
+            margin: 0 auto;
+        }
+
+        .chat-box {
+            background: var(--card-bg);
+            border-radius: 10px;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+            padding: 20px;
+            margin-bottom: 20px;
+            height: 60vh;
+            overflow-y: auto;
+        }
+
+        .message {
+            margin: 10px 0;
+            padding: 12px;
+            border-radius: 8px;
+            animation: fadeIn 0.3s ease-in;
+        }
+
+        .user-message {
+            background: #e3f2fd;
+            margin-left: 20%;
+            border: 1px solid #bbdefb;
+        }
+
+        .assistant-message {
+            background: #f5f5f5;
+            margin-right: 20%;
+        }
+
+        .system-message {
+            background: #fff3e0;
+            font-size: 0.9em;
+            padding: 8px;
+            border-radius: 4px;
+            margin: 5px 0;
+        }
+
+        .input-group {
+            display: flex;
+            gap: 10px;
+        }
+
+        input[type="text"] {
+            flex: 1;
+            padding: 12px;
+            border: 1px solid #ddd;
+            border-radius: 8px;
+            font-size: 16px;
+        }
+
+        button {
+            background: var(--primary-color);
+            color: white;
+            border: none;
+            padding: 12px 24px;
+            border-radius: 8px;
+            cursor: pointer;
+            transition: background 0.3s;
+        }
+
+        button:disabled {
+            background: #90caf9;
+            cursor: not-allowed;
+        }
+
+        @keyframes fadeIn {
+            from { opacity: 0; transform: translateY(10px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+
+        .status-indicator {
+            color: #666;
+            font-size: 0.9em;
+            text-align: center;
+            padding: 10px;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>双臂机器人控制台</h1>
+        <div class="chat-box" id="chat"></div>
+        <div class="input-group">
+            <input type="text" id="message" placeholder="请输入指令，例如：请把香蕉放进白色篮子里">
+            <button onclick="sendMessage()" id="sendBtn">发送</button>
+        </div>
+        <div class="status-indicator" id="status"></div>
+    </div>
+
+    <script>
+        let currentSessionId = null;
+        let eventSource = null;
+
+        // 初始化会话
+        async function initializeSession() {
+            try {
+                const response = await fetch('/api/new_session', {
+                    method: 'POST'
+                });
+                const data = await response.json();
+                currentSessionId = data.session_id;
+                showStatus('会话已就绪', 'success');
+            } catch (error) {
+                showStatus('无法创建新会话，请刷新页面重试', 'error');
+            }
+        }
+
+
+        async function sendMessage() {
+            const input = document.getElementById('message');
+            const message = input.value.trim();
+            if (!message) return;
+
+            const btn = document.getElementById('sendBtn');
+            btn.disabled = true;
+            input.value = '';
+            addMessage('user', message);
+
+            try {
+                // 创建新的AbortController
+                abortController = new AbortController();
+                
+                const response = await fetch('/api/message', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({
+                        session_id: currentSessionId,
+                        message: message
+                    }),
+                    signal: abortController.signal
+                });
+
+                if (!response.ok) throw new Error(`HTTP error! ${response.status}`);
+                
+                const reader = response.body.getReader();
+                const decoder = new TextDecoder();
+                
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    
+                    const chunk = decoder.decode(value);
+                    chunk.split('\n\n').forEach(eventStr => {
+                        if (eventStr.startsWith('data: ')) {
+                            const event = JSON.parse(eventStr.replace('data: ', ''));
+                            handleEvent(event);
+                        }
+                    });
+                }
+            } catch (error) {
+                if (error.name !== 'AbortError') {
+                    showStatus(`请求失败: ${error.message}`, 'error');
+                }
+            } finally {
+                btn.disabled = false;
+                abortController = null;
+            }
+        }
+
+        // 事件处理器
+        function handleEvent(event) {
+            switch(event.type) {
+                case 'assistant':
+                    addMessage('assistant', event.content);
+                    break;
+                case 'tool_call':
+                    addSystemMessage(`🛠️ 调用工具: ${event.name}`, JSON.stringify(event.args));
+                    break;
+                case 'tool_result':
+                    addSystemMessage(`⚙️ 工具 ${event.name}执行结果`, event.result);
+                    break;
+                case 'error':
+                    addSystemMessage('❌ 发生错误', event.content);
+                    break;
+                case 'end':
+                    document.getElementById('sendBtn').disabled = false;
+                    eventSource.close();
+                    break;
+            }
+        }
+
+        // 添加消息到聊天框
+        function addMessage(sender, content) {
+            const chatBox = document.getElementById('chat');
+            const messageDiv = document.createElement('div');
+            messageDiv.className = `message ${sender}-message`;
+            messageDiv.innerHTML = `
+                <div><strong>${sender === 'user' ? '您' : '机器人'}:</strong></div>
+                <div>${content}</div>
+            `;
+            chatBox.appendChild(messageDiv);
+            chatBox.scrollTop = chatBox.scrollHeight;
+        }
+
+        // 添加系统消息
+        function addSystemMessage(title, content) {
+            const chatBox = document.getElementById('chat');
+            const systemDiv = document.createElement('div');
+            systemDiv.className = 'system-message';
+            systemDiv.innerHTML = `
+                <div><strong>${title}</strong></div>
+                <div style="font-family: monospace; margin-top: 5px;">${content}</div>
+            `;
+            chatBox.appendChild(systemDiv);
+            chatBox.scrollTop = chatBox.scrollHeight;
+        }
+
+        // 显示状态提示
+        function showStatus(text, type = 'info') {
+            const statusDiv = document.getElementById('status');
+            statusDiv.textContent = text;
+            statusDiv.style.color = type === 'error' ? '#d32f2f' : '#666';
+        }
+
+        // 页面加载时初始化
+        window.onload = initializeSession;
+
+        // 输入框回车支持
+        document.getElementById('message').addEventListener('keypress', (e) => {
+            if (e.key === 'Enter') {
+                sendMessage();
+            }
+        });
+    </script>
+</body>
+</html>

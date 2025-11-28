@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""
+双臂堆叠立方体环境 - 基于ManiSkill框架使用GEN72-EG2机器人
+"""
+
+import os
+import sys
+import numpy as np
+import torch
+import sapien
+from transforms3d.euler import euler2quat
+
+from mani_skill.agents.multi_agent import MultiAgent
+from mani_skill.envs.sapien_env import BaseEnv
+from mani_skill.envs.utils.randomization.pose import random_quaternions
+from mani_skill.sensors.camera import CameraConfig
+from mani_skill.utils import common, sapien_utils
+from mani_skill.utils.building import actors
+from mani_skill.utils.registration import register_env
+from mani_skill.utils.scene_builder.table import TableSceneBuilder
+from mani_skill.utils.structs.pose import Pose
+from mani_skill.utils.structs.types import GPUMemoryConfig, SimConfig
+
+# 设置环境变量以使SAPIEN可以渲染
+os.environ['SAPIEN_HEADLESS'] = '0'
+
+# 添加必要的路径
+current_dir = os.path.dirname(os.path.abspath(__file__))
+if current_dir not in sys.path:
+    sys.path.append(current_dir)
+
+# 导入GEN72-EG2机器人注册模块 - 直接导入本地的模块
+try:
+    # 使用本地的注册函数和机器人类
+    from register_gen72_robot import GEN72EG2Robot, register_to_envs
+    
+    # 确保机器人已注册到环境中
+    register_to_envs()
+    
+    # 获取机器人的UID
+    robot_uid = GEN72EG2Robot.uid
+    print(f"成功导入GEN72-EG2机器人，UID: {robot_uid}")
+except ImportError as e:
+    print(f"导入机器人注册模块失败: {e}")
+    robot_uid = "gen72_eg2_robot"  # 假设已经通过其他方式注册
+
+# 导入新的带相机的 Agent 类
+try:
+    # 确保从 register_gen72_robot 导入带相机版本
+    from register_gen72_robot import GEN72EG2RobotWristCam, register_to_envs
+    # 确保机器人已注册 (如果需要，调整 register_to_envs)
+    # 假设 register_to_envs 会处理所有已注册的Agent或者装饰器会自动处理
+    register_to_envs()
+    robot_wristcam_uid = GEN72EG2RobotWristCam.uid
+    print(f"成功导入带腕部相机的 GEN72-EG2 机器人，UID: {robot_wristcam_uid}")
+except ImportError as e:
+    print(f"导入带相机机器人失败: {e}")
+    robot_wristcam_uid = "gen72_eg2_robot_wristcam" # 备用UID
+
+@register_env("TwoRobotStackCube-v1", max_episode_steps=100)
+class TwoRobotStackCubeEnv(BaseEnv):
+    """
+    双臂堆叠立方体环境 - 使用 GEN72-EG2 机器人
+    
+    任务描述: 两个机器人合作堆叠两个立方体。一个机器人需要拾取蓝色立方体放在目标区域，
+    另一个机器人需要拾取绿色立方体并放置在蓝色立方体上方。
+    """
+    
+    # 支持的机器人配置 - 使用新的带相机的 UID
+    SUPPORTED_ROBOTS = [(robot_wristcam_uid, robot_wristcam_uid)]
+    
+    # 目标区域大小
+    goal_radius = 0.06
+    
+    def __init__(
+        self,
+        *args,
+        # 默认使用带相机的机器人
+        robot_uids=(robot_wristcam_uid, robot_wristcam_uid),
+        robot_init_qpos_noise=0.02,
+        **kwargs
+    ):
+        self.robot_init_qpos_noise = robot_init_qpos_noise
+        # 确保传入的 UID 是我们期望的带相机的 UID
+        if robot_uids != (robot_wristcam_uid, robot_wristcam_uid):
+            print(f"警告：环境默认使用带相机机器人 {robot_wristcam_uid}，但收到了 {robot_uids}。将强制使用默认值。")
+            robot_uids = (robot_wristcam_uid, robot_wristcam_uid)
+        print(f"环境初始化中，使用的 robot_uids: {robot_uids}") # 确认使用的UID
+        super().__init__(*args, robot_uids=robot_uids, **kwargs)
+    
+    @property
+    def _default_sim_config(self):
+        """默认的模拟配置"""
+        return SimConfig(
+            gpu_memory_config=GPUMemoryConfig(
+                found_lost_pairs_capacity=2**25,
+                max_rigid_patch_count=2**19,
+                max_rigid_contact_count=2**21,
+            )
+        )
+    
+    @property
+    def _default_sensor_configs(self):
+        """默认的传感器配置"""
+        pose = sapien_utils.look_at(eye=[0.3, 0, 0.6], target=[-0.1, 0, 0.1])
+        return [CameraConfig("base_camera", pose, 128, 128, np.pi / 2, 0.01, 100)]
+    
+    @property
+    def _default_human_render_camera_configs(self):
+        """默认的人类渲染相机配置"""
+        pose = sapien_utils.look_at(eye=[0.6, 0.2, 0.4], target=[-0.1, 0, 0.1])
+        return CameraConfig("render_camera", pose, 512, 512, 1, 0.01, 100)
+    
+    def _load_agent(self, options: dict):
+        """加载机器人智能体"""
+        # 为左右机器人设置初始位姿
+        print(f"正在加载机器人，使用的UID: {self.robot_uids}")
+        super()._load_agent(
+            options, [sapien.Pose(p=[0, -0.5, 0]), sapien.Pose(p=[0, 0.5, 0])]
+        )
+        print("机器人加载完成。") # 可以添加简单的日志确认
+    
+    def _load_scene(self, options: dict):
+        """加载场景"""
+        # 设置立方体尺寸
+        self.cube_half_size = common.to_tensor([0.02] * 3, device=self.device)
+        
+        # 使用TableSceneBuilder创建桌面场景
+        self.table_scene = TableSceneBuilder(
+            env=self, robot_init_qpos_noise=self.robot_init_qpos_noise
+        )
+        
+        try:
+            # 构建桌面场景
+            self.table_scene.build()
+            
+            # 创建蓝色立方体
+            self.cubeA = actors.build_cube(
+                self.scene,
+                half_size=0.02,
+                color=np.array([12, 42, 160, 255]) / 255,  # 蓝色
+                name="cubeA",
+                initial_pose=sapien.Pose(p=[1, 0, 0.02]),
+            )
+            
+            # 创建绿色立方体
+            self.cubeB = actors.build_cube(
+                self.scene,
+                half_size=0.02,
+            color=[0, 1, 0, 1],  # 绿色
+                name="cubeB",
+                initial_pose=sapien.Pose(p=[-1, 0, 0.02]),
+            )
+            
+            # 创建目标区域
+            self.goal_region = actors.build_red_white_target(
+                self.scene,
+                radius=self.goal_radius,
+                thickness=1e-5,
+                name="goal_region",
+                add_collision=False,
+                body_type="kinematic",
+                initial_pose=sapien.Pose(),
+            )
+        except Exception as e:
+            print(f"场景加载错误: {e}")
+            import traceback
+            traceback.print_exc()
+            raise
+    
+    def _initialize_episode(self, env_idx: torch.Tensor, options: dict):
+        """初始化每个回合"""
+        with torch.device(self.device):
+            # 获取批次大小
+            b = len(env_idx)
+            
+            try:
+                # 初始化桌面场景
+                self.table_scene.initialize(env_idx)
+                
+                # 设置蓝色立方体的位置
+                cubeA_xyz = torch.zeros((b, 3), device=self.device)
+                cubeA_xyz[:, 0] = torch.rand((b,), device=self.device) * 0.1 - 0.05
+                cubeA_xyz[:, 1] = -0.15 - torch.rand((b,), device=self.device) * 0.1 + 0.05
+                cubeA_xyz[:, 2] = 0.02
+                
+                # 生成随机旋转
+                qs = random_quaternions(
+                    b,
+                    lock_x=True,
+                    lock_y=True,
+                    lock_z=False,
+                    device=self.device
+                )
+                
+                # 设置蓝色立方体的姿态
+                self.cubeA.set_pose(Pose.create_from_pq(p=cubeA_xyz, q=qs))
+                
+                # 设置绿色立方体的位置
+                cubeB_xyz = torch.zeros((b, 3), device=self.device)
+                cubeB_xyz[:, 0] = torch.rand((b,), device=self.device) * 0.1 - 0.05
+                cubeB_xyz[:, 1] = 0.15 + torch.rand((b,), device=self.device) * 0.1 - 0.05
+                cubeB_xyz[:, 2] = 0.02
+                
+                # 生成随机旋转
+                qs = random_quaternions(
+                    b,
+                    lock_x=True,
+                    lock_y=True,
+                    lock_z=False,
+                    device=self.device
+                )
+                
+                # 设置绿色立方体的姿态
+                self.cubeB.set_pose(Pose.create_from_pq(p=cubeB_xyz, q=qs))
+                
+                # 设置目标区域的位置
+                target_region_xyz = torch.zeros((b, 3), device=self.device)
+                target_region_xyz[:, 0] = torch.rand((b,), device=self.device) * 0.1 - 0.05
+                target_region_xyz[:, 1] = 0.0  # 居中放置
+                target_region_xyz[..., 2] = 1e-3  # 略高于桌面
+                
+                # 设置目标区域的姿态
+                self.goal_region.set_pose(
+                    Pose.create_from_pq(
+                        p=target_region_xyz,
+                        q=euler2quat(0, np.pi / 2, 0),
+                    )
+                )
+            except Exception as e:
+                print(f"初始化回合时出错: {e}")
+                import traceback
+                traceback.print_exc()
+                raise
+    
+    @property
+    def left_agent(self):
+        """获取左侧机器人"""
+        return self.agent.agents[0]
+    
+    @property
+    def right_agent(self):
+        """获取右侧机器人"""
+        return self.agent.agents[1]
+    
+    def evaluate(self):
+        """评估当前状态"""
+        # 获取立方体位置
+        pos_A = self.cubeA.pose.p
+        pos_B = self.cubeB.pose.p
+        
+        # 计算立方体之间的偏移
+        offset = pos_A - pos_B
+        
+        # 检查XY平面上立方体是否对齐
+        xy_flag = (
+            torch.linalg.norm(offset[..., :2], axis=1)
+            <= torch.linalg.norm(self.cube_half_size[:2]) + 0.005
+        )
+        
+        # 检查Z轴上立方体是否堆叠
+        z_flag = torch.abs(offset[..., 2] - self.cube_half_size[..., 2] * 2) <= 0.005
+        
+        # 判断立方体A是否在立方体B上方
+        is_cubeA_on_cubeB = torch.logical_and(xy_flag, z_flag)
+        
+        # 计算立方体B到目标区域的距离
+        cubeB_to_goal_dist = torch.linalg.norm(
+            self.cubeB.pose.p[:, :2] - self.goal_region.pose.p[..., :2], axis=1
+        )
+        
+        # 判断立方体B是否放置在目标区域
+        cubeB_placed = cubeB_to_goal_dist < self.goal_radius
+        
+        # 判断立方体是否被抓取
+        is_cubeA_grasped = self.left_agent.is_grasping(self.cubeA)
+        is_cubeB_grasped = self.right_agent.is_grasping(self.cubeB)
+        
+        # 判断任务是否成功完成
+        success = (
+            is_cubeA_on_cubeB * cubeB_placed * (~is_cubeA_grasped) * (~is_cubeB_grasped)
+        )
+        
+        return {
+            "is_cubeA_grasped": is_cubeA_grasped,
+            "is_cubeB_grasped": is_cubeB_grasped,
+            "is_cubeA_on_cubeB": is_cubeA_on_cubeB,
+            "cubeB_placed": cubeB_placed,
+            "success": success.bool(),
+        }
+    
+    def _get_obs_extra(self, info: dict):
+        """获取额外的观察信息"""
+        # BaseEnv 会自动收集传感器数据 (包括相机)
+        # 这个方法只用于添加非传感器、非 qpos/qvel 的状态信息
+        obs = dict(
+            left_arm_tcp=self.left_agent.tcp.pose.raw_pose,
+            right_arm_tcp=self.right_agent.tcp.pose.raw_pose,
+        )
+        if "state" in self.obs_mode:
+            obs.update(
+                goal_region_pos=self.goal_region.pose.p,
+                cubeA_pose=self.cubeA.pose.raw_pose,
+                cubeB_pose=self.cubeB.pose.raw_pose,
+                left_arm_tcp_to_cubeA_pos=self.cubeA.pose.p - self.left_agent.tcp.pose.p,
+                right_arm_tcp_to_cubeB_pos=self.cubeB.pose.p - self.right_agent.tcp.pose.p,
+                cubeA_to_cubeB_pos=self.cubeB.pose.p - self.cubeA.pose.p,
+            )
+        return obs
+    
+    def compute_dense_reward(self, obs: any, action: torch.Tensor, info: dict):
+        """计算密集奖励"""
+        # 阶段1: 接近并抓取
+        # 计算左机械臂到立方体A的距离
+        cubeA_to_left_arm_tcp_dist = torch.linalg.norm(
+            self.left_agent.tcp.pose.p - self.cubeA.pose.p, axis=1
+        )
+        
+        # 计算右机械臂推动位置的姿态
+        right_arm_push_pose = Pose.create_from_pq(
+            p=self.cubeB.pose.p + torch.tensor([0, self.cube_half_size[0] + 0.005, 0], device=self.device)
+        )
+        
+        # 计算右机械臂到推动位置的距离
+        right_arm_to_push_pose_dist = torch.linalg.norm(
+            right_arm_push_pose.p - self.right_agent.tcp.pose.p, axis=1
+        )
+        
+        # 计算接近奖励
+        reach_reward = (
+            1 - torch.tanh(5 * cubeA_to_left_arm_tcp_dist)
+            + 1 - torch.tanh(5 * right_arm_to_push_pose_dist)
+        ) / 2
+        
+        # 立方体位置
+        cubeA_pos = self.cubeA.pose.p
+        cubeB_pos = self.cubeB.pose.p
+        
+        # 初始奖励
+        reward = (reach_reward + info["is_cubeA_grasped"]) / 2
+        
+        # 阶段1通过条件
+        place_stage_reached = info["is_cubeA_grasped"]
+        
+        # 阶段2: 放置底部立方体并继续抓住立方体A
+        # 计算立方体B到目标区域的距离
+        cubeB_to_goal_dist = torch.linalg.norm(
+            cubeB_pos[:, :2] - self.goal_region.pose.p[..., :2], axis=1
+        )
+        
+        # 放置奖励
+        place_reward = 1 - torch.tanh(5 * cubeB_to_goal_dist)
+        
+        # 阶段2奖励
+        stage_2_reward = place_reward + info["is_cubeA_grasped"]
+        
+        # 更新通过阶段1的奖励
+        reward[place_stage_reached] = 2 + stage_2_reward[place_stage_reached] / 2
+        
+        # 阶段2通过条件
+        cubeB_placed_and_cubeA_grasped = info["cubeB_placed"] * info["is_cubeA_grasped"]
+        
+        # 阶段3: 放置顶部立方体，同时右机械臂移开给左机械臂留出空间
+        # 计算立方体A的目标位置
+        goal_xyz = torch.hstack(
+            [cubeB_pos[:, :2], (cubeB_pos[:, 2] + self.cube_half_size[2] * 2)[:, None]]
+        )
+        
+        # 计算立方体A到目标位置的距离
+        cubeA_to_goal_dist = torch.linalg.norm(goal_xyz - cubeA_pos, axis=1)
+        
+        # 放置奖励
+        place_reward = 1 - torch.tanh(5 * cubeA_to_goal_dist)
+        
+        # 计算右机械臂离开奖励
+        right_arm_leave_reward = 1 - torch.tanh(
+            5 * (self.right_agent.tcp.pose.p[:, 1] - 0.2).abs()
+        )
+        
+        # 阶段3奖励
+        stage_3_reward = place_reward * 2 + right_arm_leave_reward
+        
+        # 更新通过阶段2的奖励
+        reward[cubeB_placed_and_cubeA_grasped] = (
+            4 + stage_3_reward[cubeB_placed_and_cubeA_grasped]
+        )
+        
+        # 阶段3通过条件
+        cubes_placed = info["is_cubeA_on_cubeB"] * info["cubeB_placed"]
+        
+        # 阶段4: 使两个机械臂停止抓取
+        # 计算夹爪宽度
+        gripper_width = (self.left_agent.robot.get_qlimits()[0, -1, 1] * 2).to(self.device)
+        
+        # 左机械臂松开奖励
+        ungrasp_reward_left = (
+            torch.sum(self.left_agent.robot.get_qpos()[:, -2:], axis=1) / gripper_width
+        )
+        ungrasp_reward_left[~info["is_cubeA_grasped"]] = 1.0
+        
+        # 右机械臂松开奖励
+        ungrasp_reward_right = (
+            torch.sum(self.right_agent.robot.get_qpos()[:, -2:], axis=1) / gripper_width
+        )
+        ungrasp_reward_right[~info["is_cubeB_grasped"]] = 1.0
+        
+        # 更新通过阶段3的奖励
+        reward[cubes_placed] = (
+            8 + (ungrasp_reward_left + ungrasp_reward_right)[cubes_placed] / 2
+        )
+        
+        # 成功完成奖励
+        reward[info["success"]] = 10
+        
+        return reward
+    
+    def compute_normalized_dense_reward(self, obs: any, action: torch.Tensor, info: dict):
+        """计算归一化密集奖励"""
+        return self.compute_dense_reward(obs=obs, action=action, info=info) / 10 
