@@ -2,3 +2,23 @@
 my_urdf/rm_models/
 checkpoints/sam_vit_h_4b8939.pth
 *sam_vit_h_4b8939.pth
+
+# Python caches
+**/__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# Build artifacts from local extension compilation
+**/build/
+**/*.egg-info/
+graspnet_dependencies/knn_modules.py
+graspnet_dependencies/pointnet2_modules.py
+
+# Generated runtime outputs
+**/capture_images/
+**/capture_images_after_move/
+**/capture_images_workflow/
+**/episode_images/
+
+# Generated processed URDFs
+**/*.processed.urdf
