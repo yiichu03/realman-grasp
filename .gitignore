@@ -1,6 +1,9 @@
 01ckpt/
 my_urdf/rm_models/
 checkpoints/sam_vit_h_4b8939.pth
+checkpoints/florence-2-large/
+checkpoints/huggingface-cache/
+checkpoints/huggingface-modules/
 *sam_vit_h_4b8939.pth
 
 # Python caches
@@ -19,6 +22,8 @@ graspnet_dependencies/pointnet2_modules.py
 **/capture_images_after_move/
 **/capture_images_workflow/
 **/episode_images/
+**/grasp_visualizations/
+**/logs/
 
 # Generated processed URDFs
 **/*.processed.urdf

@@ -13,7 +13,12 @@ import open3d as o3d # 新增: 用于点云去噪
 from pathlib import Path
 _this_file = Path(__file__).resolve()
 _this_file_dir = _this_file.parent
-_project_root = _this_file_dir.parent.parent # 假设 ppo_... 在项目根目录下一层
+_project_root = _this_file_dir.parent
+_florence_model_dir = Path(os.environ.get("REALMAN_FLORENCE_DIR", str(_project_root / "checkpoints/florence-2-large")))
+_florence_cache_dir = Path(os.environ.get("REALMAN_FLORENCE_CACHE_DIR", str(_project_root / "checkpoints/huggingface-cache")))
+_florence_modules_dir = Path(os.environ.get("HF_MODULES_CACHE", str(_project_root / "checkpoints/huggingface-modules")))
+_florence_revision = os.environ.get("REALMAN_FLORENCE_REVISION", "21a599d414c4d928c9032694c424fb94458e3594")
+os.environ["HF_MODULES_CACHE"] = str(_florence_modules_dir)
 # --- 新增结束 ---
 
 # --- Florence-2 Imports ---
@@ -26,6 +31,8 @@ from segment_anything import sam_model_registry, SamPredictor
 device = "cuda" if torch.cuda.is_available() else "cpu"
 print(f"Perception Pipeline using device: {device}")
 torch_dtype = torch.float16 if torch.cuda.is_available() else torch.float32
+florence_device = os.environ.get("REALMAN_FLORENCE_DEVICE", device)
+sam_device = os.environ.get("REALMAN_SAM_DEVICE", device)
 
 # --- Global Variables for Models (Load once) ---
 florence_model = None
@@ -36,25 +43,75 @@ sam_predictor = None
 # Model Loading Functions
 # --------------------------------------------------------------------------
 
+def _load_florence_pair(model_source, *, local_files_only):
+    florence_model_obj = AutoModelForCausalLM.from_pretrained(
+        model_source,
+        torch_dtype=torch_dtype,
+        trust_remote_code=True,
+        local_files_only=local_files_only,
+        cache_dir=str(_florence_cache_dir),
+        revision=_florence_revision,
+    ).to(florence_device).eval()
+
+    florence_processor_obj = AutoProcessor.from_pretrained(
+        model_source,
+        trust_remote_code=True,
+        local_files_only=local_files_only,
+        cache_dir=str(_florence_cache_dir),
+        revision=_florence_revision,
+    )
+    return florence_model_obj, florence_processor_obj
+
+
+def _get_sam_runtime_device():
+    if sam_predictor is None:
+        return None
+    try:
+        return str(next(sam_predictor.model.parameters()).device)
+    except Exception:
+        return sam_device
+
+
+def _move_sam_to_device(target_device):
+    global sam_predictor
+    if sam_predictor is None:
+        return False
+    sam_predictor.model.to(device=target_device)
+    print(f"SAM: moved model to device: {target_device}")
+    return True
+
+
 def load_florence_model(model_id="microsoft/Florence-2-large"):
     """Loads the Florence-2 model and processor.
     Returns True if successful, False otherwise.
     """
     global florence_model, florence_processor
     if florence_model is None or florence_processor is None:
+        _florence_cache_dir.mkdir(parents=True, exist_ok=True)
         print(f"Loading Florence-2 model ({model_id})...")
+        print(f"Florence-2 revision: {_florence_revision}")
+        print(f"Florence-2 target device: {florence_device}")
         try:
-            florence_model = AutoModelForCausalLM.from_pretrained(
-                model_id,
-                torch_dtype=torch_dtype,
-                trust_remote_code=True
-            ).to(device).eval() # Set to evaluation mode
-
-            florence_processor = AutoProcessor.from_pretrained(
-                model_id,
-                trust_remote_code=True
-            )
-            print("Florence-2 model loaded successfully.")
+            if _florence_model_dir.exists():
+                print(f"优先从项目目录加载 Florence-2: {_florence_model_dir}")
+                try:
+                    florence_model, florence_processor = _load_florence_pair(
+                        str(_florence_model_dir),
+                        local_files_only=True,
+                    )
+                except Exception as local_err:
+                    print(f"项目目录中的 Florence-2 不完整或不可用，回退到项目内 Hugging Face 缓存: {local_err}")
+                    florence_model, florence_processor = _load_florence_pair(
+                        model_id,
+                        local_files_only=False,
+                    )
+            else:
+                print(f"项目目录中未找到 Florence-2，使用项目内缓存目录: {_florence_cache_dir}")
+                florence_model, florence_processor = _load_florence_pair(
+                    model_id,
+                    local_files_only=False,
+                )
+            print(f"Florence-2 model loaded successfully on device: {florence_device}.")
             return True
         except Exception as e:
             print(f"Error loading Florence-2 model: {e}")
@@ -75,9 +132,9 @@ def load_sam_model(model_path, model_type="vit_h"):
             return False
         try:
             sam = sam_model_registry[model_type](checkpoint=model_path)
-            sam.to(device=device)
+            sam.to(device=sam_device)
             sam_predictor = SamPredictor(sam)
-            print("SAM model loaded successfully.")
+            print(f"SAM model loaded successfully on device: {sam_device}.")
             return True
         except Exception as e:
             print(f"Error loading SAM model: {e}")
@@ -108,7 +165,11 @@ def detect_object_florence(image_pil, text_prompt):
     image_width, image_height = image_pil.size
 
     try:
-        inputs = florence_processor(text=full_prompt, images=image_pil, return_tensors="pt").to(device, torch_dtype)
+        print(f"Florence-2: Prompt='{full_prompt}', Image Size=({image_width}, {image_height})")
+        inputs = florence_processor(text=full_prompt, images=image_pil, return_tensors="pt").to(florence_device, torch_dtype)
+        if hasattr(inputs, "keys"):
+            input_shapes = {k: tuple(v.shape) for k, v in inputs.items() if hasattr(v, "shape")}
+            print(f"Florence-2: Processor input tensor shapes: {input_shapes}")
 
         with torch.no_grad(): # Ensure no gradients are calculated
             generated_ids = florence_model.generate(
@@ -117,9 +178,10 @@ def detect_object_florence(image_pil, text_prompt):
                 max_new_tokens=1024,
                 do_sample=False,
                 num_beams=3,
+                use_cache=False,
             )
         generated_text = florence_processor.batch_decode(generated_ids, skip_special_tokens=False)[0]
-        # print("Florence-2 Generated Text:", generated_text) # Optional debug print
+        print(f"Florence-2 Generated Text: {generated_text}")
 
         # Parse output
         loc_tokens = re.findall(r'<loc_(\d+)>', generated_text)
@@ -150,7 +212,9 @@ def detect_object_florence(image_pil, text_prompt):
                     max_area = area
                     top_1_bbox = bbox
             if top_1_bbox:
-                print(f"Florence-2: Detected '{text_prompt}' (largest bbox): {top_1_bbox}")
+                x1, y1, x2, y2 = top_1_bbox
+                bbox_center = [(x1 + x2) / 2.0, (y1 + y2) / 2.0]
+                print(f"Florence-2: Detected '{text_prompt}' (largest bbox): {top_1_bbox}, center={bbox_center}, area={(x2 - x1) * (y2 - y1)}")
                 return top_1_bbox
             else:
                  print(f"Florence-2: Parsed boxes but failed to select largest one for '{text_prompt}'.")
@@ -180,7 +244,8 @@ def segment_object_sam(image_np, bbox):
     input_box = np.array(bbox)
 
     try:
-        print("SAM: Setting image...")
+        current_sam_device = _get_sam_runtime_device()
+        print(f"SAM: Setting image on device: {current_sam_device}")
         sam_predictor.set_image(image_np)
         print(f"SAM: Predicting mask with bbox: {input_box}")
 
@@ -200,6 +265,36 @@ def segment_object_sam(image_np, bbox):
             print("SAM: Prediction returned no masks.")
             return None
 
+    except RuntimeError as e:
+        error_text = str(e).lower()
+        current_sam_device = _get_sam_runtime_device()
+        if "out of memory" in error_text and current_sam_device is not None and current_sam_device.startswith("cuda"):
+            print(f"SAM: CUDA OOM on device {current_sam_device}. Clearing cache and retrying on CPU...")
+            try:
+                torch.cuda.empty_cache()
+            except Exception as clear_err:
+                print(f"SAM: torch.cuda.empty_cache() failed: {clear_err}")
+            try:
+                _move_sam_to_device("cpu")
+                sam_predictor.set_image(image_np)
+                print(f"SAM: Retrying mask prediction on CPU with bbox: {input_box}")
+                masks, scores, logits = sam_predictor.predict(
+                    point_coords=None,
+                    point_labels=None,
+                    box=input_box[None, :],
+                    multimask_output=False,
+                )
+                if masks.shape[0] > 0:
+                    mask = masks[0]
+                    print(f"SAM: CPU retry succeeded. Score: {scores[0]:.4f}")
+                    return mask
+                print("SAM: CPU retry returned no masks.")
+                return None
+            except Exception as cpu_retry_err:
+                print(f"Error during SAM CPU retry: {cpu_retry_err}")
+                return None
+        print(f"Error during SAM segmentation: {e}")
+        return None
     except Exception as e:
         print(f"Error during SAM segmentation: {e}")
         return None

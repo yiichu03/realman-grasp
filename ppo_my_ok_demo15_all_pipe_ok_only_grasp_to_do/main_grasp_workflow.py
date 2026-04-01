@@ -27,7 +27,10 @@ from grasp_prediction_utils import (
     depth_to_point_cloud,
     get_grasp_poses_from_graspnet, # 导入占位符函数
     get_camera_pose_in_base,
+    get_camera_pose_candidates_in_base,
     transform_grasp_to_base,
+    reorient_grasp_pose_topdown,
+    rotate_grasp_pose_about_tool_z,
     matrix_to_sapien_pose,
     pose_to_transformation_matrix, # 如果本文件还需要它
     visualize_grasps, # 新增: 可视化工具
@@ -55,10 +58,78 @@ _this_file = Path(__file__).resolve()
 _this_file_dir = _this_file.parent
 _project_root = _this_file_dir.parent # 修正: .parent.parent 错误, .parent 才是正确的项目根目录
 
+ENABLE_GRASP_VIS = os.environ.get("REALMAN_ENABLE_GRASP_VIS", "0") == "1"
+SAVE_GRASP_VIS = os.environ.get("REALMAN_SAVE_GRASP_VIS", "1") == "1"
+ENABLE_PERCEPTION_VIS = os.environ.get("REALMAN_ENABLE_PERCEPTION_VIS", "0") == "1"
+KEEP_FINAL_RENDER_LOOP = os.environ.get("REALMAN_KEEP_RENDER_LOOP", "0") == "1"
+FORCE_TOPDOWN_GRASP = os.environ.get("REALMAN_FORCE_TOPDOWN_GRASP", "1") == "1"
+TOPDOWN_TOOL_ROLL_DEG = float(os.environ.get("REALMAN_TOPDOWN_TOOL_ROLL_DEG", "90"))
+TOPDOWN_ALIGNMENT_THRESHOLD = float(os.environ.get("REALMAN_TOPDOWN_ALIGNMENT_THRESHOLD", "0.95"))
+TOPDOWN_PENALTY_WEIGHT = float(os.environ.get("REALMAN_TOPDOWN_PENALTY_WEIGHT", "0.08"))
+GRASP_CANDIDATE_EVAL_COUNT = int(os.environ.get("REALMAN_GRASP_CANDIDATE_EVAL_COUNT", "10"))
+FORCE_OBJECT_CENTER_TARGET = os.environ.get("REALMAN_FORCE_OBJECT_CENTER_TARGET", "1") == "1"
+FORCE_OBJECT_AXIS_ALIGNED_TOPDOWN = os.environ.get("REALMAN_FORCE_OBJECT_AXIS_ALIGNED_TOPDOWN", "0") == "1"
+TOPDOWN_OBJECT_AXIS_ROLE = os.environ.get("REALMAN_TOPDOWN_OBJECT_AXIS_ROLE", "tool_y").lower()
+LINK7_TCP_OFFSET_LOCAL = np.array([0.0, -0.009, 0.08], dtype=np.float64)
+ENABLE_SYSTEMATIC_TARGET_BIAS = os.environ.get("REALMAN_ENABLE_SYSTEMATIC_TARGET_BIAS", "0") == "1"
+SYSTEMATIC_TARGET_BIAS_LOCAL = np.array([
+    float(os.environ.get("REALMAN_SYSTEMATIC_BIAS_X", "0.0")),
+    float(os.environ.get("REALMAN_SYSTEMATIC_BIAS_Y", "0.0")),
+    float(os.environ.get("REALMAN_SYSTEMATIC_BIAS_Z", "0.0")),
+], dtype=np.float64)
+ENABLE_APPROACH_TARGET_COMPENSATION = os.environ.get("REALMAN_ENABLE_APPROACH_TARGET_COMPENSATION", "0") == "1"
+APPROACH_TARGET_COMPENSATION_LOCAL = np.array([-0.03, 0.018, 0.022], dtype=np.float64)
+GRIPPER_APPROACH_OPEN_VAL = float(os.environ.get("REALMAN_GRIPPER_APPROACH_OPEN_VAL", "0.03"))
+MID_APPROACH_OFFSET = float(os.environ.get("REALMAN_MID_APPROACH_OFFSET", "0.03"))
+GRIPPER_PRE_CLOSE_VAL = float(os.environ.get("REALMAN_GRIPPER_PRE_CLOSE_VAL", "0.012"))
+ENABLE_ADAPTIVE_FINAL_TARGET_CORRECTION = os.environ.get("REALMAN_ENABLE_ADAPTIVE_FINAL_TARGET_CORRECTION", "0") == "1"
+ADAPTIVE_FINAL_CORRECTION_GAIN = float(os.environ.get("REALMAN_ADAPTIVE_FINAL_CORRECTION_GAIN", "0.35"))
+ADAPTIVE_FINAL_CORRECTION_CLIP_LOCAL = np.array([
+    float(os.environ.get("REALMAN_ADAPTIVE_FINAL_CORR_CLIP_X", "0.02")),
+    float(os.environ.get("REALMAN_ADAPTIVE_FINAL_CORR_CLIP_Y", "0.02")),
+    float(os.environ.get("REALMAN_ADAPTIVE_FINAL_CORR_CLIP_Z", "0.02")),
+], dtype=np.float64)
+POSE_REFINEMENT_MAX_ITERS = int(os.environ.get("REALMAN_POSE_REFINEMENT_MAX_ITERS", "1"))
+POSE_REFINEMENT_POSITION_TOL = float(os.environ.get("REALMAN_POSE_REFINEMENT_POSITION_TOL", "0.02"))
+POSE_REFINEMENT_CORRECTION_GAIN = float(os.environ.get("REALMAN_POSE_REFINEMENT_CORRECTION_GAIN", "0.8"))
+POSE_REFINEMENT_MAX_STEP = float(os.environ.get("REALMAN_POSE_REFINEMENT_MAX_STEP", "0.04"))
+POSE_REFINEMENT_REGRESSION_TOL = float(os.environ.get("REALMAN_POSE_REFINEMENT_REGRESSION_TOL", "0.003"))
+FINAL_APPROACH_REFINEMENT_MAX_ITERS = int(os.environ.get("REALMAN_FINAL_APPROACH_REFINEMENT_MAX_ITERS", "1"))
+FINAL_APPROACH_POSITION_TOL = float(os.environ.get("REALMAN_FINAL_APPROACH_POSITION_TOL", "0.012"))
+FINAL_APPROACH_CORRECTION_GAIN = float(os.environ.get("REALMAN_FINAL_APPROACH_CORRECTION_GAIN", "0.6"))
+FINAL_APPROACH_MAX_STEP = float(os.environ.get("REALMAN_FINAL_APPROACH_MAX_STEP", "0.02"))
+APPROACH_ABORT_MAX_QPOS_ERROR = float(os.environ.get("REALMAN_APPROACH_ABORT_MAX_QPOS_ERROR", "0.35"))
+APPROACH_ABORT_TCP_DIST = float(os.environ.get("REALMAN_APPROACH_ABORT_TCP_DIST", "0.08"))
+APPROACH_ABORT_OBJECT_DISPLACEMENT = float(os.environ.get("REALMAN_APPROACH_ABORT_OBJECT_DISPLACEMENT", "0.15"))
+
 # --- 新增结束 ---
 
 # --- 新增: 平滑移动辅助函数 ---
-def smooth_move_to_qpos(env, target_qpos_7d, gripper_val, num_steps=100, render=True):
+def _left_arm_qpos_error(env, target_qpos_7d):
+    """Return current left-arm qpos error statistics against a 7D target."""
+    agent_left = env.agent.agents[0]
+    current_qpos_left = agent_left.robot.get_qpos()[0, :7]
+    if target_qpos_7d.ndim > 1:
+        target_qpos_7d = target_qpos_7d.squeeze(0)
+    diff = current_qpos_left - target_qpos_7d.to(current_qpos_left.device, dtype=current_qpos_left.dtype)
+    return {
+        "current": current_qpos_left.detach().cpu(),
+        "target": target_qpos_7d.detach().cpu(),
+        "l2": float(torch.linalg.norm(diff).item()),
+        "max_abs": float(torch.max(torch.abs(diff)).item()),
+    }
+
+
+def smooth_move_to_qpos(
+    env,
+    target_qpos_7d,
+    gripper_val,
+    num_steps=100,
+    render=True,
+    settle_steps=80,
+    qpos_tolerance=0.02,
+    log_prefix="Move",
+):
     """
     平滑移动到目标关节位置 (线性插值)。
     
@@ -68,6 +139,9 @@ def smooth_move_to_qpos(env, target_qpos_7d, gripper_val, num_steps=100, render=
         gripper_val (float): 夹爪目标值 (保持不变或改变)。
         num_steps (int): 插值步数，越多越平滑。
         render (bool): 是否渲染。
+        settle_steps (int): 插值结束后保持最终目标的额外步数，帮助 PD 控制器收敛。
+        qpos_tolerance (float): 左臂 7D 关节最大绝对误差收敛阈值（弧度）。
+        log_prefix (str): 日志前缀。
     """
     device = env.device
     agent_left = env.agent.agents[0]
@@ -100,9 +174,12 @@ def smooth_move_to_qpos(env, target_qpos_7d, gripper_val, num_steps=100, render=
     # 右臂保持当前位置 (截取前8个受控关节)
     action_right_8d = current_qpos_right.squeeze(0)[:8]
 
+    final_action_left_8d = None
+    final_error_stats = None
     for step in range(num_steps):
         # 构造左臂动作: 当前步的 7D 手臂 + 固定的夹爪
         action_left_8d = torch.cat((traj_qpos[step], gripper_tensor), dim=0)
+        final_action_left_8d = action_left_8d
         
         action = {
             left_key: action_left_8d,
@@ -116,16 +193,328 @@ def smooth_move_to_qpos(env, target_qpos_7d, gripper_val, num_steps=100, render=
             print(f"平滑移动 step {step} 出错: {e}")
             break
 
+    # 4. 在最终目标位姿额外保持若干步，减少 PD 控制器的跟踪滞后
+    if final_action_left_8d is not None and settle_steps > 0:
+        for settle_step in range(settle_steps):
+            action = {
+                left_key: final_action_left_8d,
+                right_key: action_right_8d
+            }
+            try:
+                env.step(action)
+                if render and env.render_mode == "human":
+                    env.render()
+            except Exception as e:
+                print(f"{log_prefix} 保持收敛 step {settle_step} 出错: {e}")
+                break
+
+            error_stats = _left_arm_qpos_error(env, target_qpos_7d)
+            final_error_stats = error_stats
+            if error_stats["max_abs"] <= qpos_tolerance:
+                print(
+                    f"{log_prefix} 关节收敛完成: settle_step={settle_step + 1}, "
+                    f"max_abs={error_stats['max_abs']:.4f}, l2={error_stats['l2']:.4f}"
+                )
+                break
+        else:
+            error_stats = _left_arm_qpos_error(env, target_qpos_7d)
+            final_error_stats = error_stats
+            print(
+                f"{log_prefix} 保持收敛结束但仍有误差: "
+                f"max_abs={error_stats['max_abs']:.4f}, l2={error_stats['l2']:.4f}"
+            )
+    if final_error_stats is None:
+        final_error_stats = _left_arm_qpos_error(env, target_qpos_7d)
+    return final_error_stats
+
 # --- 新增: 辅助函数将 (p, q) 转换为 4x4 变换矩阵 ---
 def pose_to_transformation_matrix(position, quaternion_wxyz):
     """将 (位置, 四元数 WXYZ) 转换为 4x4 变换矩阵"""
     # ikpy 通常使用 XYZW, transforms3d 使用 WXYZ
+    position = np.asarray(position).reshape(-1)
+    quaternion_wxyz = np.asarray(quaternion_wxyz).reshape(-1)
     mat = tq.quat2mat(quaternion_wxyz)
     transform = np.identity(4)
     transform[:3, :3] = mat
     transform[:3, 3] = position
     return transform
 # --- 新增结束 ---
+
+
+def actor_position_to_numpy(actor):
+    """Extract an actor position as a flat NumPy xyz array when available."""
+    if actor is None or not hasattr(actor, "pose"):
+        return None
+
+    position = actor.pose.p
+    if hasattr(position, "cpu"):
+        position = position.cpu().numpy()
+    position = np.asarray(position)
+    if position.ndim > 1:
+        position = position.squeeze(0)
+    if position.shape != (3,):
+        return None
+    return position
+
+
+def link7_pose_to_estimated_tcp_center_world(pose_like, tcp_offset_local=LINK7_TCP_OFFSET_LOCAL):
+    """Estimate the gripper pinch-center world position from the current Link7 pose."""
+    if pose_like is None:
+        return None
+
+    p = pose_like.p
+    q = pose_like.q
+    if hasattr(p, "cpu"):
+        p = p.cpu().numpy()
+    if hasattr(q, "cpu"):
+        q = q.cpu().numpy()
+    p = np.asarray(p).reshape(-1)
+    q = np.asarray(q).reshape(-1)
+    if p.shape[0] != 3 or q.shape[0] != 4:
+        return None
+
+    T_World_Link7 = pose_to_transformation_matrix(p, q)
+    tcp_center_world = (T_World_Link7 @ np.append(tcp_offset_local, 1.0))[:3]
+    return tcp_center_world
+
+
+def get_robot_base_transform(agent):
+    """Return the current base pose of the robot as T_World_Base."""
+    base_pose = agent.robot.pose
+    p_base = base_pose.p
+    q_base = base_pose.q
+    if hasattr(p_base, "cpu"):
+        p_base = p_base.cpu().numpy()
+    if hasattr(q_base, "cpu"):
+        q_base = q_base.cpu().numpy()
+    p_base = np.asarray(p_base)
+    q_base = np.asarray(q_base)
+    if p_base.ndim > 1:
+        p_base = p_base.squeeze(0)
+    if q_base.ndim > 1:
+        q_base = q_base.squeeze(0)
+    return pose_to_transformation_matrix(p_base, q_base)
+
+
+def pose_position_to_numpy(pose_like):
+    """Extract xyz position from a pose-like object."""
+    if pose_like is None or not hasattr(pose_like, "p"):
+        return None
+    position = pose_like.p
+    if hasattr(position, "cpu"):
+        position = position.cpu().numpy()
+    position = np.asarray(position)
+    if position.ndim > 1:
+        position = position.squeeze(0)
+    if position.shape != (3,):
+        return None
+    return position
+
+
+def move_link7_pose_with_refinement(
+    env,
+    agent_left,
+    target_pose_base,
+    gripper_val,
+    urdf_path,
+    ee_link_name,
+    all_sapien_joint_names,
+    device,
+    dtype,
+    *,
+    num_steps,
+    settle_steps,
+    qpos_tolerance,
+    log_prefix,
+    render=True,
+    max_iters=POSE_REFINEMENT_MAX_ITERS,
+    position_tolerance=POSE_REFINEMENT_POSITION_TOL,
+    correction_gain=POSE_REFINEMENT_CORRECTION_GAIN,
+    max_step=POSE_REFINEMENT_MAX_STEP,
+    regression_tolerance=POSE_REFINEMENT_REGRESSION_TOL,
+):
+    """
+    Execute a Link7 target pose with closed-loop position refinement in simulation.
+
+    The controller first moves to the requested IK target, measures the actual Link7
+    world position, then applies a small Cartesian correction and retries until the
+    position error is below the threshold or the iteration budget is exhausted.
+    """
+    refined_target_pos_base = np.asarray(target_pose_base.p, dtype=np.float64).copy()
+    target_quat_base = np.asarray(target_pose_base.q, dtype=np.float64).copy()
+
+    last_move_error_stats = None
+    last_actual_link7_world = None
+    last_target_link7_world = None
+    last_position_error = None
+    converged = False
+    best_move_error_stats = None
+    best_actual_link7_world = None
+    best_target_link7_world = None
+    best_position_error = None
+    best_target_pose_base = sapien.Pose(p=refined_target_pos_base.copy(), q=target_quat_base.copy())
+    best_arm_qpos = None
+
+    for iteration in range(max_iters):
+        current_target_pose_base = sapien.Pose(p=refined_target_pos_base, q=target_quat_base)
+        print(
+            f"{log_prefix} 位置闭环迭代 {iteration + 1}/{max_iters}: "
+            f"target_pos_base={np.round(refined_target_pos_base, 4)}"
+        )
+
+        current_qpos = agent_left.robot.get_qpos()
+        ik_result, ik_success = compute_ik_with_pybullet(
+            urdf_path=urdf_path,
+            ee_link_name=ee_link_name,
+            target_pose_base=current_target_pose_base,
+            current_sapien_qpos=current_qpos,
+            all_sapien_joint_names=all_sapien_joint_names,
+            device=device,
+            dtype=dtype,
+        )
+        if not ik_success or ik_result is None:
+            print(f"{log_prefix} 位置闭环迭代 {iteration + 1}: IK 失败。")
+            return {
+                "success": False,
+                "converged": False,
+                "move_error_stats": last_move_error_stats,
+                "actual_link7_world": last_actual_link7_world,
+                "target_link7_world": last_target_link7_world,
+                "position_error": last_position_error,
+                "target_pose_base": current_target_pose_base,
+            }
+
+        last_move_error_stats = smooth_move_to_qpos(
+            env,
+            ik_result,
+            gripper_val,
+            num_steps=num_steps,
+            settle_steps=settle_steps,
+            qpos_tolerance=qpos_tolerance,
+            log_prefix=f"{log_prefix}-Iter{iteration + 1}",
+            render=render,
+        )
+
+        link7_pose_world = agent_left.tcp.pose if hasattr(agent_left, "tcp") else agent_left.ee_link.pose
+        actual_link7_world = pose_position_to_numpy(link7_pose_world)
+        T_World_Base = get_robot_base_transform(agent_left)
+        target_link7_world = (T_World_Base @ np.append(refined_target_pos_base, 1.0))[:3]
+
+        if actual_link7_world is None:
+            print(f"{log_prefix} 位置闭环迭代 {iteration + 1}: 无法读取当前 Link7 世界坐标。")
+            return {
+                "success": False,
+                "converged": False,
+                "move_error_stats": last_move_error_stats,
+                "actual_link7_world": None,
+                "target_link7_world": target_link7_world,
+                "position_error": None,
+                "target_pose_base": current_target_pose_base,
+            }
+
+        position_error_world = target_link7_world - actual_link7_world
+        position_error = float(np.linalg.norm(position_error_world))
+        print(
+            f"{log_prefix} 位置闭环迭代 {iteration + 1}: "
+            f"target_world={np.round(target_link7_world, 4)}, "
+            f"actual_world={np.round(actual_link7_world, 4)}, "
+            f"pos_err={position_error:.4f} m"
+        )
+
+        last_actual_link7_world = actual_link7_world
+        last_target_link7_world = target_link7_world
+        last_position_error = position_error
+
+        current_arm_qpos = agent_left.robot.get_qpos()[0, :7].detach().clone()
+        if best_position_error is None or position_error < best_position_error:
+            best_position_error = position_error
+            best_move_error_stats = last_move_error_stats
+            best_actual_link7_world = actual_link7_world.copy()
+            best_target_link7_world = target_link7_world.copy()
+            best_target_pose_base = sapien.Pose(p=refined_target_pos_base.copy(), q=target_quat_base.copy())
+            best_arm_qpos = current_arm_qpos
+
+        if position_error <= position_tolerance:
+            converged = True
+            print(f"{log_prefix} Link7 位置闭环收敛: {position_error:.4f} <= {position_tolerance:.4f}")
+            break
+
+        if (
+            best_position_error is not None
+            and position_error > best_position_error + regression_tolerance
+        ):
+            print(
+                f"{log_prefix} 位置闭环迭代 {iteration + 1}: 误差开始恶化 "
+                f"({position_error:.4f} > {best_position_error:.4f} + {regression_tolerance:.4f})，"
+                "停止继续外推并回退到当前最优停位。"
+            )
+            break
+
+        if iteration == max_iters - 1:
+            break
+
+        correction_world = np.clip(position_error_world * correction_gain, -max_step, max_step)
+        correction_base = T_World_Base[:3, :3].T @ correction_world
+        refined_target_pos_base = refined_target_pos_base + correction_base
+        print(
+            f"{log_prefix} 位置闭环迭代 {iteration + 1}: "
+            f"应用 base 修正 {np.round(correction_base, 4)} -> 新 target_pos_base={np.round(refined_target_pos_base, 4)}"
+        )
+
+    if best_arm_qpos is not None:
+        current_arm_qpos = agent_left.robot.get_qpos()[0, :7]
+        if torch.max(torch.abs(current_arm_qpos - best_arm_qpos.to(current_arm_qpos.device, dtype=current_arm_qpos.dtype))).item() > 1e-3:
+            print(f"{log_prefix} 回退到本轮最佳停位...")
+            best_move_error_stats = smooth_move_to_qpos(
+                env,
+                best_arm_qpos,
+                gripper_val,
+                num_steps=max(15, num_steps // 2),
+                settle_steps=max(40, settle_steps // 2),
+                qpos_tolerance=qpos_tolerance,
+                log_prefix=f"{log_prefix}-Best",
+                render=render,
+            )
+
+    return {
+        "success": True,
+        "converged": converged,
+        "move_error_stats": best_move_error_stats if best_move_error_stats is not None else last_move_error_stats,
+        "actual_link7_world": best_actual_link7_world if best_actual_link7_world is not None else last_actual_link7_world,
+        "target_link7_world": best_target_link7_world if best_target_link7_world is not None else last_target_link7_world,
+        "position_error": best_position_error if best_position_error is not None else last_position_error,
+        "target_pose_base": best_target_pose_base,
+    }
+
+
+def estimate_horizontal_object_axis_in_base(points_cam, T_Base_Cam):
+    """Estimate the object's dominant horizontal axis in base frame from masked point cloud."""
+    if points_cam is None:
+        return None
+    points_cam = np.asarray(points_cam, dtype=np.float64)
+    if points_cam.ndim != 2 or points_cam.shape[1] != 3 or len(points_cam) < 10:
+        return None
+    if T_Base_Cam is None or np.asarray(T_Base_Cam).shape != (4, 4):
+        return None
+
+    R = T_Base_Cam[:3, :3]
+    t = T_Base_Cam[:3, 3]
+    points_base = (R @ points_cam.T).T + t
+    centered_xy = points_base[:, :2] - np.median(points_base[:, :2], axis=0, keepdims=True)
+    if np.linalg.norm(centered_xy) < 1e-8:
+        return None
+
+    try:
+        _, _, vh = np.linalg.svd(centered_xy, full_matrices=False)
+        principal_xy = vh[0]
+    except np.linalg.LinAlgError:
+        return None
+
+    axis_base = np.array([principal_xy[0], principal_xy[1], 0.0], dtype=np.float64)
+    norm = np.linalg.norm(axis_base)
+    if norm < 1e-8:
+        return None
+    return axis_base / norm
 
 # --- 新增: 使用 IKPy 的 IK 函数 ---
 def compute_ik_with_pybullet(
@@ -272,10 +661,8 @@ def compute_ik_with_pybullet(
         print(f"PyBullet 初始关节猜测 (len {len(initial_guess_pb)}): {np.round(initial_guess_pb, 4)}")
 
         # --- 5. 调用 PyBullet IK ---
-        print("调用 PyBullet calculateInverseKinematics (带限制，无初始猜测)...") # Modified print
-        # solver=0 uses the default DLS solver. Can try p.IK_SDLS for Selective Damped Least Squares
-        # maxNumIterations and residualThreshold control convergence
-        # --- 修改: 保留关节空间参数，移除 currentPosition 和优化参数 --- 
+        print("调用 PyBullet calculateInverseKinematics (带限制，使用当前关节作为 restPoses)...")
+        # 使用当前关节作为 restPoses，优先保持同一 IK 支路，避免 Pre-Grasp -> Approach 期间腕部翻转。
         ik_solution_pb = p.calculateInverseKinematics(
             robot_id,
             ee_link_pb_index,
@@ -284,35 +671,28 @@ def compute_ik_with_pybullet(
             lowerLimits=pb_lower_limits,    # 保留
             upperLimits=pb_upper_limits,    # 保留
             jointRanges=pb_joint_ranges,    # 保留
-            restPoses=pb_rest_poses,        # 保留
-            # currentPosition=initial_guess_pb, # 移除
-            # solver=0,                     # 移除
-            # maxNumIterations=200,         # 移除
-            # residualThreshold=.001          # 移除
+            restPoses=initial_guess_pb,
+            solver=p.IK_SDLS,
+            maxNumIterations=200,
+            residualThreshold=.001
         )
-        # --- 修改结束 ---
         
         # 检查返回结果长度是否与活动关节数匹配
         if ik_solution_pb is None or len(ik_solution_pb) != num_active_pb_joints:
              print(f"错误: PyBullet IK 计算失败或返回结果长度 ({len(ik_solution_pb) if ik_solution_pb else 'None'}) 与活动关节数 ({num_active_pb_joints}) 不匹配。")
-             # 尝试不带 currentPosition 再算一次 (现在这个调用和上面一样了)
-             print("再次调用 IK (参数与第一次相同)...") # Modified print
-             # --- 修改: 第二次尝试也移除 currentPosition 等 --- 
+             print("再次调用 IK (回退到默认 DLS/null-space 设置)...")
              ik_solution_pb = p.calculateInverseKinematics(
                  robot_id, ee_link_pb_index, target_pos, target_orn_xyzw,
-                 lowerLimits=pb_lower_limits, # 保留
-                 upperLimits=pb_upper_limits, # 保留
-                 jointRanges=pb_joint_ranges, # 保留
-                 restPoses=pb_rest_poses    # 保留
-                 # currentPosition 移除
-                 # solver, maxNumIterations, residualThreshold 移除
+                 lowerLimits=pb_lower_limits,
+                 upperLimits=pb_upper_limits,
+                 jointRanges=pb_joint_ranges,
+                 restPoses=initial_guess_pb
              )
-             # --- 修改结束 ---
              if ik_solution_pb is None or len(ik_solution_pb) != num_active_pb_joints:
                   print("再次尝试 IK 失败。")
                   return None, False
              else:
-                  print("不使用 currentPosition 的 IK 成功。")
+                  print("回退 IK 成功。")
                      
         print(f"PyBullet IK 求解完成。解 (len {len(ik_solution_pb)}): {np.round(ik_solution_pb, 4)}")
 
@@ -782,17 +1162,9 @@ def test_set_pose_and_capture():
             # --- 开始运行感知流程 (如果参数有效) ---
             if rgb_saved and depth_saved and intrinsics_cv is not None and cam2world_matrix is not None:
                 print("--- 开始运行感知流程 ---")
-                # --- 新增: 从 perception_pipeline 导入 run_perception ---
-                # try:
-                #     from perception_pipeline import run_perception
-                # except ImportError as e:
-                #     print(f"无法导入 run_perception: {e}")
-                #     run_perception = None # 设为 None 以便后续检查
-                # --- 新增结束 ---
-
-                # --- 临时禁用感知 ---
-                run_perception = None # 强制禁用
-                center_point_camera = None # 设为 None
+                # 粗定位阶段目前仍沿用固定世界坐标，但不能覆盖已导入的 run_perception，
+                # 否则第二阶段的香蕉点云筛选会被一起禁用。
+                center_point_camera = None
 
                 # if run_perception: # 确保导入成功
                 #     object_name = "the banana" # 或其他您想检测的物体
@@ -1128,6 +1500,8 @@ def test_set_pose_and_capture():
             camera_name_base = "hand_camera"
             current_obs_grasp = None
             intrinsics_cv_grasp = None
+            extrinsic_cv_grasp = None
+            cam2world_gl_grasp = None
             
             # 获取最新的观测值和内参
             try:
@@ -1157,6 +1531,22 @@ def test_set_pose_and_capture():
                         if intrinsics_cv_grasp.ndim == 3 and intrinsics_cv_grasp.shape[0] == 1: intrinsics_cv_grasp = intrinsics_cv_grasp.squeeze(0)
                         print(f"为 GraspNet 获取到内参 (Shape: {intrinsics_cv_grasp.shape})")
                     else: print("警告: 新 obs 中未找到 'intrinsic_cv'")
+
+                    if "extrinsic_cv" in sensor_params:
+                        extrinsic_cv_grasp = sensor_params["extrinsic_cv"]
+                        if hasattr(extrinsic_cv_grasp, 'cpu'): extrinsic_cv_grasp = extrinsic_cv_grasp.cpu().numpy()
+                        if extrinsic_cv_grasp.ndim == 3 and extrinsic_cv_grasp.shape[0] == 1: extrinsic_cv_grasp = extrinsic_cv_grasp.squeeze(0)
+                        print(f"为抓取位姿转换获取到外参 extrinsic_cv (Shape: {extrinsic_cv_grasp.shape})")
+                    else:
+                        print("警告: 新 obs 中未找到 'extrinsic_cv'，后续将回退到 camera_link 估计。")
+
+                    if "cam2world_gl" in sensor_params:
+                        cam2world_gl_grasp = sensor_params["cam2world_gl"]
+                        if hasattr(cam2world_gl_grasp, 'cpu'): cam2world_gl_grasp = cam2world_gl_grasp.cpu().numpy()
+                        if cam2world_gl_grasp.ndim == 3 and cam2world_gl_grasp.shape[0] == 1: cam2world_gl_grasp = cam2world_gl_grasp.squeeze(0)
+                        print(f"为抓取位姿转换获取到 cam2world_gl (Shape: {cam2world_gl_grasp.shape})")
+                    else:
+                        print("警告: 新 obs 中未找到 'cam2world_gl'。")
                 else: print("警告: 未能在新的 obs 中找到有效的 sensor_param 或相机内参。")
 
             except Exception as e:
@@ -1197,6 +1587,7 @@ def test_set_pose_and_capture():
             # --- 2025-11-28 修改: 集成感知管道 (Florence-2 + SAM) ---
             
             masked_point_cloud_np = point_cloud_np # 默认使用全场景点云
+            obj_center_cam = None
             
             if final_rgb_exists and final_depth_exists and intrinsics_exist:
                 print("\n--- 正在运行感知管道 (Florence-2 + SAM) 以定位 'banana' ---")
@@ -1216,7 +1607,7 @@ def test_set_pose_and_capture():
                             intrinsics=intrinsics_cv_grasp,
                             text_prompt="the banana", # <--- 指定要抓取的物体
                             sam_model_path=sam_checkpoint_path,
-                            show_visuals=True # 显示感知结果图
+                            show_visuals=ENABLE_PERCEPTION_VIS
                         )
                         
                         if perception_result is not None:
@@ -1226,6 +1617,8 @@ def test_set_pose_and_capture():
                                 obj_center, obj_pcd, obj_mask = perception_result
                                 print(f"感知成功! 找到物体中心: {obj_center}")
                                 print(f"获取到物体点云，包含 {len(obj_pcd)} 个点。")
+                                if obj_center is not None:
+                                    obj_center_cam = np.asarray(obj_center, dtype=np.float64).reshape(3)
                                 
                                 if len(obj_pcd) > 100: # 只有点数足够才替换
                                     masked_point_cloud_np = obj_pcd
@@ -1299,20 +1692,33 @@ def test_set_pose_and_capture():
             
             if grasps_to_visualize and (isinstance(grasps_to_visualize, list) and len(grasps_to_visualize) > 0 or 
                                         (GRASPNET_AVAILABLE and isinstance(grasps_to_visualize, GraspGroup) and len(grasps_to_visualize) > 0)):
-                vis_filename = os.path.join(image_save_dir, "graspnet_vis.png")
-                print(f"正在生成抓取可视化...")
-                try:
-                    # 将 masked_point_cloud_np 转换为 Open3D 点云
-                    vis_pcd = o3d.geometry.PointCloud()
-                    vis_pcd.points = o3d.utility.Vector3dVector(masked_point_cloud_np)
-                    
-                    # 传入 GraspGroup 或矩阵列表
-                    # 使用更大的窗口尺寸便于观察
-                    visualize_grasps(vis_pcd, grasps_to_visualize, intrinsics_cv_grasp, np.eye(4), vis_filename, width=800, height=600, max_grasps=10)
-                except Exception as vis_err:
-                    import traceback
-                    print(f"可视化生成失败: {vis_err}")
-                    print(traceback.format_exc())
+                if SAVE_GRASP_VIS or ENABLE_GRASP_VIS:
+                    grasp_vis_dir = _this_file_dir / "grasp_visualizations"
+                    grasp_vis_dir.mkdir(parents=True, exist_ok=True)
+                    vis_filename = str(grasp_vis_dir / f"graspnet_vis_{time.strftime('%Y%m%d_%H%M%S')}.png")
+                    print("正在生成抓取可视化...")
+                    try:
+                        # 将 masked_point_cloud_np 转换为 Open3D 点云
+                        vis_pcd = o3d.geometry.PointCloud()
+                        vis_pcd.points = o3d.utility.Vector3dVector(masked_point_cloud_np)
+                        
+                        visualize_grasps(
+                            vis_pcd,
+                            grasps_to_visualize,
+                            intrinsics_cv_grasp,
+                            np.eye(4),
+                            vis_filename,
+                            width=800,
+                            height=600,
+                            max_grasps=10,
+                            show_window=ENABLE_GRASP_VIS,
+                        )
+                    except Exception as vis_err:
+                        import traceback
+                        print(f"可视化生成失败: {vis_err}")
+                        print(traceback.format_exc())
+                else:
+                    print("REALMAN_SAVE_GRASP_VIS 与 REALMAN_ENABLE_GRASP_VIS 均未启用，跳过抓取可视化。")
             else:
                 if masked_point_cloud_np is None:
                     print("警告: 点云为空，跳过可视化。")
@@ -1323,32 +1729,210 @@ def test_set_pose_and_capture():
             # --- 选择抓取位姿并转换到基座标系 --- 
             target_grasp_pose_base_sapien = None # 初始化最终用于 IK 的目标位姿 (sapien.Pose)
             chosen_grasp_T_Base_Grasp = None   # 初始化变换后的矩阵
+            chosen_link7_target_T_Base = None  # Link7 的 IK 目标位姿矩阵
             T_Base_Cam_current = None          # 初始化当前 T_Base_Cam
+            object_horizontal_axis_base = None
             
             if predicted_grasps_cam_frame: # 仅当 GraspNet 返回结果时处理
                 print("\\n--- 处理抓取位姿 ---")
-                # 1. 选择一个抓取位姿 (简单选择第一个)
-                chosen_grasp_T_Cam_Grasp = predicted_grasps_cam_frame[0]
-                print(f"选择的抓取位姿 T_Cam_Grasp:\\n{np.round(chosen_grasp_T_Cam_Grasp, 3)}")
+                # 1. 先初始化默认抓取候选
+                chosen_grasp_idx = 0
+                chosen_grasp_T_Cam_Grasp = predicted_grasps_cam_frame[chosen_grasp_idx]
+                if obj_center_cam is None:
+                    print("未获取到香蕉中心点，后续将回退到使用第一个抓取候选。")
 
                 # 2. 计算当前相机到基座的变换 T_Base_Cam
                 print("计算当前的 T_Base_Cam...")
-                T_Base_Cam_current = get_camera_pose_in_base(agent_left, camera_link_name="camera_link")
+                camera_pose_candidates = get_camera_pose_candidates_in_base(
+                    agent_left,
+                    camera_link_name="camera_link",
+                    extrinsic_cv=extrinsic_cv_grasp,
+                    cam2world_gl=cam2world_gl_grasp,
+                )
+
+                selected_candidate_name = None
+                T_World_Base = None
+                if camera_pose_candidates:
+                    try:
+                        base_pose = agent_left.robot.pose
+                        p_base = base_pose.p
+                        q_base = base_pose.q
+                        if hasattr(p_base, 'cpu'):
+                            p_base = p_base.cpu().numpy()
+                        if hasattr(q_base, 'cpu'):
+                            q_base = q_base.cpu().numpy()
+                        if np.asarray(p_base).ndim > 1:
+                            p_base = np.asarray(p_base).squeeze(0)
+                        if np.asarray(q_base).ndim > 1:
+                            q_base = np.asarray(q_base).squeeze(0)
+                        T_World_Base = pose_to_transformation_matrix(p_base, q_base)
+                    except Exception as base_pose_err:
+                        print(f"警告: 计算 T_World_Base 失败，无法对相机位姿候选打分: {base_pose_err}")
+                        T_World_Base = None
+
+                    candidate_scores = []
+                    if obj_center_cam is not None and T_World_Base is not None:
+                        obj_center_cam_h = np.append(obj_center_cam, 1.0)
+                        for candidate_name, candidate_T_Base_Cam in camera_pose_candidates.items():
+                            try:
+                                obj_center_world = (T_World_Base @ candidate_T_Base_Cam @ obj_center_cam_h)[:3]
+                                coarse_dist = np.linalg.norm(obj_center_world - center_point_world)
+                                print(f"  相机位姿候选 {candidate_name}: 感知中心世界坐标={np.round(obj_center_world, 4)}, 与粗定位中心距离={coarse_dist:.4f} m")
+                                candidate_scores.append((coarse_dist, candidate_name, candidate_T_Base_Cam))
+                            except Exception as candidate_err:
+                                print(f"  相机位姿候选 {candidate_name} 打分失败: {candidate_err}")
+
+                    if candidate_scores:
+                        candidate_scores.sort(key=lambda item: item[0])
+                        _, selected_candidate_name, T_Base_Cam_current = candidate_scores[0]
+                        print(f"选择相机位姿候选: {selected_candidate_name}")
+                        print(f"计算得到 T_Base_Cam:\n{np.round(T_Base_Cam_current, 3)}")
+                    else:
+                        for fallback_name in ("cam2world_gl", "extrinsic_cv", "camera_link_assumed"):
+                            if fallback_name in camera_pose_candidates:
+                                selected_candidate_name = fallback_name
+                                T_Base_Cam_current = camera_pose_candidates[fallback_name]
+                                print(f"未能对相机位姿候选完成打分，回退使用 {selected_candidate_name}")
+                                print(f"计算得到 T_Base_Cam:\n{np.round(T_Base_Cam_current, 3)}")
+                                break
+                else:
+                    T_Base_Cam_current = get_camera_pose_in_base(
+                        agent_left,
+                        camera_link_name="camera_link",
+                        extrinsic_cv=extrinsic_cv_grasp,
+                        cam2world_gl=cam2world_gl_grasp,
+                    )
                 
                 # 3. 转换抓取位姿到基座标系
                 if T_Base_Cam_current is not None:
+                    if obj_center_cam is not None:
+                        candidate_eval_count = min(len(predicted_grasps_cam_frame), max(1, GRASP_CANDIDATE_EVAL_COUNT))
+                        world_down = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+                        candidate_metrics = []
+                        print(f"按“香蕉中心距离 + top-down 对齐”重排前 {candidate_eval_count} 个抓取候选...")
+                        for candidate_idx, grasp_matrix in enumerate(predicted_grasps_cam_frame[:candidate_eval_count]):
+                            center_dist = float(np.linalg.norm(grasp_matrix[:3, 3] - obj_center_cam))
+                            candidate_T_Base_Grasp = transform_grasp_to_base(
+                                grasp_pose_cam=grasp_matrix,
+                                T_Base_Cam=T_Base_Cam_current,
+                                verbose=False,
+                            )
+                            if candidate_T_Base_Grasp is None:
+                                continue
+                            tool_z = candidate_T_Base_Grasp[:3, 2]
+                            tool_z_norm = np.linalg.norm(tool_z)
+                            if tool_z_norm < 1e-8:
+                                continue
+                            tool_z = tool_z / tool_z_norm
+                            down_alignment = float(np.dot(tool_z, world_down))
+                            topdown_penalty = 1.0 - np.clip(down_alignment, -1.0, 1.0)
+                            composite_score = center_dist + TOPDOWN_PENALTY_WEIGHT * topdown_penalty
+                            candidate_metrics.append((composite_score, candidate_idx, center_dist, down_alignment))
+                            print(
+                                f"  候选 {candidate_idx}: center_dist={center_dist:.4f} m, "
+                                f"down_alignment={down_alignment:.3f}, score={composite_score:.4f}"
+                            )
+
+                        if candidate_metrics:
+                            candidate_metrics.sort(key=lambda item: item[0])
+                            _, chosen_grasp_idx, chosen_center_dist, chosen_down_alignment = candidate_metrics[0]
+                            chosen_grasp_T_Cam_Grasp = predicted_grasps_cam_frame[chosen_grasp_idx]
+                            print(
+                                f"选中抓取候选: idx={chosen_grasp_idx}, "
+                                f"center_dist={chosen_center_dist:.4f} m, "
+                                f"down_alignment={chosen_down_alignment:.3f}"
+                            )
+                        else:
+                            print("警告: 抓取候选重排失败，回退到使用第一个候选。")
+                    else:
+                        print("未获取到香蕉中心点，回退到使用第一个抓取候选。")
+
+                    print(f"选择的抓取位姿 T_Cam_Grasp:\\n{np.round(chosen_grasp_T_Cam_Grasp, 3)}")
                     chosen_grasp_T_Base_Grasp = transform_grasp_to_base(
                         grasp_pose_cam=chosen_grasp_T_Cam_Grasp, 
                         T_Base_Cam=T_Base_Cam_current
                     )
+
+                    if chosen_grasp_T_Base_Grasp is not None:
+                        chosen_tool_z = chosen_grasp_T_Base_Grasp[:3, 2]
+                        chosen_tool_z = chosen_tool_z / max(np.linalg.norm(chosen_tool_z), 1e-8)
+                        chosen_down_alignment = float(np.dot(chosen_tool_z, np.array([0.0, 0.0, -1.0], dtype=np.float64)))
+                        print(f"当前选中抓取的 Tool Z 与世界向下对齐度: {chosen_down_alignment:.3f}")
+                        if FORCE_OBJECT_AXIS_ALIGNED_TOPDOWN:
+                            object_horizontal_axis_base = estimate_horizontal_object_axis_in_base(
+                                masked_point_cloud_np,
+                                T_Base_Cam_current,
+                            )
+                            if object_horizontal_axis_base is not None:
+                                print(f"估计香蕉水平主轴 (Base): {np.round(object_horizontal_axis_base, 3)}")
+                            else:
+                                print("未能从香蕉点云估计稳定的水平主轴，将回退到原始抓取方向。")
+                        if FORCE_TOPDOWN_GRASP and chosen_down_alignment < TOPDOWN_ALIGNMENT_THRESHOLD:
+                            print(
+                                f"Tool Z 对齐度低于阈值 {TOPDOWN_ALIGNMENT_THRESHOLD:.3f}，"
+                                "应用 top-down 姿态修正。"
+                            )
+                            chosen_grasp_T_Base_Grasp = reorient_grasp_pose_topdown(
+                                chosen_grasp_T_Base_Grasp,
+                                preferred_horizontal_axis=object_horizontal_axis_base,
+                                preferred_axis_role=TOPDOWN_OBJECT_AXIS_ROLE,
+                            )
+                            if chosen_grasp_T_Base_Grasp is not None and abs(TOPDOWN_TOOL_ROLL_DEG) > 1e-6:
+                                chosen_grasp_T_Base_Grasp = rotate_grasp_pose_about_tool_z(
+                                    chosen_grasp_T_Base_Grasp,
+                                    TOPDOWN_TOOL_ROLL_DEG,
+                                )
+                        else:
+                            print("当前抓取姿态已足够接近 top-down，保持原始姿态。")
+
+                        if FORCE_OBJECT_CENTER_TARGET and obj_center_cam is not None:
+                            obj_center_cam_h = np.append(obj_center_cam, 1.0)
+                            obj_center_base = (T_Base_Cam_current @ obj_center_cam_h)[:3]
+                            old_grasp_center_base = chosen_grasp_T_Base_Grasp[:3, 3].copy()
+                            chosen_grasp_T_Base_Grasp[:3, 3] = obj_center_base
+                            print(
+                                "使用感知到的香蕉中心覆盖抓取目标平移: "
+                                f"旧值={np.round(old_grasp_center_base, 4)}, 新值={np.round(obj_center_base, 4)}"
+                            )
+
+                        if ENABLE_SYSTEMATIC_TARGET_BIAS:
+                            systematic_bias_base = chosen_grasp_T_Base_Grasp[:3, :3] @ SYSTEMATIC_TARGET_BIAS_LOCAL
+                            old_grasp_center_base = chosen_grasp_T_Base_Grasp[:3, 3].copy()
+                            chosen_grasp_T_Base_Grasp[:3, 3] = old_grasp_center_base + systematic_bias_base
+                            print(
+                                "应用稳定停位偏差补偿 (Tool Frame): "
+                                f"local={np.round(SYSTEMATIC_TARGET_BIAS_LOCAL, 4)}, "
+                                f"world_delta={np.round(systematic_bias_base, 4)}, "
+                                f"新抓取中心={np.round(chosen_grasp_T_Base_Grasp[:3, 3], 4)}"
+                            )
+
+                        if ENABLE_APPROACH_TARGET_COMPENSATION:
+                            compensation_world = chosen_grasp_T_Base_Grasp[:3, :3] @ APPROACH_TARGET_COMPENSATION_LOCAL
+                            old_grasp_center_base = chosen_grasp_T_Base_Grasp[:3, 3].copy()
+                            chosen_grasp_T_Base_Grasp[:3, 3] = old_grasp_center_base + compensation_world
+                            print(
+                                "应用 approach 目标补偿 (Tool Frame): "
+                                f"local={np.round(APPROACH_TARGET_COMPENSATION_LOCAL, 4)}, "
+                                f"world_delta={np.round(compensation_world, 4)}, "
+                                f"新抓取中心={np.round(chosen_grasp_T_Base_Grasp[:3, 3], 4)}"
+                            )
+
+                        tcp_offset_transform = np.eye(4, dtype=np.float64)
+                        tcp_offset_transform[:3, 3] = -LINK7_TCP_OFFSET_LOCAL
+                        chosen_link7_target_T_Base = chosen_grasp_T_Base_Grasp @ tcp_offset_transform
+                        print(
+                            f"应用 Link7->TCP 偏移 {np.round(LINK7_TCP_OFFSET_LOCAL, 4)} m, "
+                            "将抓取中心目标转换为 Link7 IK 目标。"
+                        )
+                        print(f"Link7 目标位姿 T_Base_Link7:\n{np.round(chosen_link7_target_T_Base, 3)}")
                 else:
                     print("错误: 未能计算 T_Base_Cam，无法转换抓取位姿。")
                     
                 # 4. 将基座标系抓取位姿矩阵转换为 sapien.Pose
-                if chosen_grasp_T_Base_Grasp is not None:
-                    target_grasp_pose_base_sapien = matrix_to_sapien_pose(chosen_grasp_T_Base_Grasp)
+                if chosen_link7_target_T_Base is not None:
+                    target_grasp_pose_base_sapien = matrix_to_sapien_pose(chosen_link7_target_T_Base)
                     if target_grasp_pose_base_sapien is not None:
-                        print("成功将抓取位姿转换为 sapien.Pose 对象。")
+                        print("成功将 Link7 目标位姿转换为 sapien.Pose 对象。")
                         
                         # --- 新增: 在 SAPIEN 场景中绘制抓取位姿 ---
                         try:
@@ -1360,13 +1944,21 @@ def test_set_pose_and_capture():
                             if hasattr(q_base, 'cpu'): q_base = q_base.cpu().numpy()
                             T_World_Base = pose_to_transformation_matrix(p_base, q_base)
                             
-                            # 计算抓取的世界位姿 T_World_Grasp = T_World_Base * T_Base_Grasp
+                            # 计算抓取中心与 Link7 目标的世界位姿
                             T_World_Grasp = T_World_Base @ chosen_grasp_T_Base_Grasp
+                            T_World_Link7_Target = T_World_Base @ chosen_link7_target_T_Base
                             
                             # 提取位置和四元数
                             grasp_p_world = T_World_Grasp[:3, 3]
                             grasp_q_world_wxyz = tq.mat2quat(T_World_Grasp[:3, :3])
                             grasp_pose_world = sapien.Pose(p=grasp_p_world, q=grasp_q_world_wxyz)
+                            print(f"预测抓取点世界坐标: {np.round(grasp_p_world, 4)}")
+                            print(f"Link7 目标世界坐标: {np.round(T_World_Link7_Target[:3, 3], 4)}")
+                            banana_world_pos = actor_position_to_numpy(getattr(env, 'banana', None))
+                            if banana_world_pos is not None:
+                                print(f"Banana 世界坐标 (GT): {np.round(banana_world_pos, 4)}")
+                                print(f"预测抓取点到 Banana GT 距离: {np.linalg.norm(grasp_p_world - banana_world_pos):.4f} m")
+                                print(f"Link7 目标到 Banana GT 距离: {np.linalg.norm(T_World_Link7_Target[:3, 3] - banana_world_pos):.4f} m")
                             
                             # 临时注释掉 SAPIEN 标记绘制，因为版本兼容性问题导致 crash
                             # try:
@@ -1400,6 +1992,12 @@ def test_set_pose_and_capture():
             # --- 基于 GraspNet 结果进行 IK 和移动 (重构为分阶段) --- 
             if target_grasp_pose_base_sapien is not None: # 仅当成功获得目标 Sapien Pose 时执行
                 print("\\n" + "-"*15 + " 开始分阶段抓取执行 " + "-"*15)
+                banana_pose_before_execution = actor_position_to_numpy(getattr(env, "banana", None))
+                adaptive_final_correction_local = np.zeros(3, dtype=np.float64)
+                final_target_grasp_T_Base = np.array(chosen_grasp_T_Base_Grasp, copy=True)
+                final_target_link7_T_Base = np.array(chosen_link7_target_T_Base, copy=True)
+                final_target_pose_base_sapien = target_grasp_pose_base_sapien
+                final_grasp_p_world = np.array(grasp_p_world, copy=True)
                 
                 # 通用 IK 参数
                 urdf_path_for_ik = str(_project_root / 'urdf_01/GEN72.urdf')
@@ -1410,78 +2008,327 @@ def test_set_pose_and_capture():
                 # ===================================================================
                 # 阶段 2.1: Pre-Grasp (移动到物体上方 20cm)
                 # ===================================================================
-                print("\\n>>> 阶段 2.1: Pre-Grasp (移动到物体上方)...")
-                pre_grasp_height = 0.20 # 20 cm
-                # 简单沿 Z 轴抬高
-                pre_grasp_pos = target_grasp_pose_base_sapien.p + np.array([0, 0, pre_grasp_height])
+                print("\\n>>> 阶段 2.1: Pre-Grasp (沿抓取接近轴后退)...")
+                pre_grasp_distance = 0.12
+                grasp_approach_axis = chosen_grasp_T_Base_Grasp[:3, 2]
+                grasp_approach_axis = grasp_approach_axis / np.linalg.norm(grasp_approach_axis)
+                pre_grasp_pos = target_grasp_pose_base_sapien.p - grasp_approach_axis * pre_grasp_distance
                 
                 # 保持抓取姿态
                 pre_grasp_pose = sapien.Pose(p=pre_grasp_pos, q=target_grasp_pose_base_sapien.q)
                 
                 print(f"  Pre-Grasp 目标位置: {pre_grasp_pos}")
+                print(f"  抓取接近轴 (Base, Tool Z): {np.round(grasp_approach_axis, 3)}")
                 
-                # IK for Pre-Grasp
-                current_qpos = agent_left.robot.get_qpos()
-                ik_result_pre, ik_success_pre = compute_ik_with_pybullet(
+                gripper_open_val = GRIPPER_APPROACH_OPEN_VAL
+                print(f"  Approach/Pre-Grasp 使用夹爪张开值: {gripper_open_val:.4f}")
+                pre_grasp_result = move_link7_pose_with_refinement(
+                    env=env,
+                    agent_left=agent_left,
+                    target_pose_base=pre_grasp_pose,
+                    gripper_val=gripper_open_val,
                     urdf_path=urdf_path_for_ik,
                     ee_link_name=ee_link_name,
-                    target_pose_base=pre_grasp_pose,
-                    current_sapien_qpos=current_qpos,
                     all_sapien_joint_names=all_sapien_joint_names,
-                    device=device, dtype=dtype
+                    device=device,
+                    dtype=dtype,
+                    num_steps=80,
+                    settle_steps=120,
+                    qpos_tolerance=0.01,
+                    log_prefix="Pre-Grasp",
                 )
                 
-                if ik_success_pre and ik_result_pre is not None:
-                    print("Pre-Grasp IK 成功，开始平滑移动...")
-                    # 移动，夹爪保持张开 (0.04)
-                    gripper_open_val = 0.04 
-                    smooth_move_to_qpos(env, ik_result_pre, gripper_open_val, num_steps=60)
+                if pre_grasp_result["success"]:
                     print("Pre-Grasp 移动完成。")
+                    try:
+                        ee_pose_world = agent_left.tcp.pose if hasattr(agent_left, "tcp") else agent_left.ee_link.pose
+                        ee_pos_world = pose_position_to_numpy(ee_pose_world)
+                        pre_grasp_target_world = pre_grasp_result["target_link7_world"]
+                        print(f"  Pre-Grasp 后末端世界坐标: {np.round(ee_pos_world, 4)}")
+                        estimated_tcp_center_world = link7_pose_to_estimated_tcp_center_world(ee_pose_world)
+                        if estimated_tcp_center_world is not None:
+                            print(f"  Pre-Grasp 后估计夹爪中心世界坐标: {np.round(estimated_tcp_center_world, 4)}")
+                        print(f"  Pre-Grasp 目标世界坐标: {np.round(pre_grasp_target_world, 4)}")
+                        print(f"  Pre-Grasp 后末端到目标距离: {np.linalg.norm(ee_pos_world - pre_grasp_target_world):.4f} m")
+                        if pre_grasp_result["position_error"] is not None:
+                            print(f"  Pre-Grasp Link7 位置闭环最终误差: {pre_grasp_result['position_error']:.4f} m")
+                        if pre_grasp_result["move_error_stats"] is not None:
+                            print(
+                                f"  Pre-Grasp 最终关节误差: "
+                                f"max_abs={pre_grasp_result['move_error_stats']['max_abs']:.4f}, "
+                                f"l2={pre_grasp_result['move_error_stats']['l2']:.4f}"
+                            )
+                        if not pre_grasp_result["converged"]:
+                            print("  警告: Pre-Grasp 未在阈值内收敛，将继续尝试 Mid-Approach。")
+                    except Exception as pre_debug_err:
+                        print(f"  获取 Pre-Grasp 后末端位姿时出错: {pre_debug_err}")
                     time.sleep(0.5) 
                 else:
-                    print("错误: Pre-Grasp IK 失败，停止执行。")
-                    # return 
+                    print("错误: Pre-Grasp 位置闭环失败，停止执行。")
+                    return
 
                 # ===================================================================
-                # 阶段 2.2: Approach (垂直下降到抓取位姿)
+                # 阶段 2.2: Mid-Approach (先到香蕉上方一小段距离)
                 # ===================================================================
-                print("\\n>>> 阶段 2.2: Approach (下降到抓取点)...")
-                # 目标即为 target_grasp_pose_base_sapien
-                
-                # IK for Approach (使用 Pre-Grasp 后的 qpos 作为初值)
-                current_qpos = agent_left.robot.get_qpos()
-                ik_result_grasp, ik_success_grasp = compute_ik_with_pybullet(
+                print("\\n>>> 阶段 2.2: Mid-Approach (先靠近到香蕉上方)...")
+                mid_approach_pos = target_grasp_pose_base_sapien.p - grasp_approach_axis * MID_APPROACH_OFFSET
+                mid_approach_pose = sapien.Pose(p=mid_approach_pos, q=target_grasp_pose_base_sapien.q)
+                print(f"  Mid-Approach 目标位置: {mid_approach_pos}")
+                mid_approach_result = move_link7_pose_with_refinement(
+                    env=env,
+                    agent_left=agent_left,
+                    target_pose_base=mid_approach_pose,
+                    gripper_val=gripper_open_val,
                     urdf_path=urdf_path_for_ik,
                     ee_link_name=ee_link_name,
-                    target_pose_base=target_grasp_pose_base_sapien,
-                    current_sapien_qpos=current_qpos,
                     all_sapien_joint_names=all_sapien_joint_names,
-                    device=device, dtype=dtype
+                    device=device,
+                    dtype=dtype,
+                    num_steps=60,
+                    settle_steps=100,
+                    qpos_tolerance=0.01,
+                    log_prefix="Mid-Approach",
                 )
-                
-                if ik_success_grasp and ik_result_grasp is not None:
-                    print("Approach IK 成功，开始平滑下降...")
-                    # 移动，夹爪保持张开
-                    smooth_move_to_qpos(env, ik_result_grasp, gripper_open_val, num_steps=40)
-                    print("Approach 移动完成。")
-                    time.sleep(0.2)
+
+                if mid_approach_result["success"]:
+                    print("Mid-Approach 移动完成。")
+                    try:
+                        ee_pose_world = agent_left.tcp.pose if hasattr(agent_left, "tcp") else agent_left.ee_link.pose
+                        estimated_mid_tcp_center_world = link7_pose_to_estimated_tcp_center_world(ee_pose_world)
+                        if estimated_mid_tcp_center_world is not None:
+                            mid_target_grasp_center_base = final_target_grasp_T_Base[:3, 3] - grasp_approach_axis * MID_APPROACH_OFFSET
+                            mid_target_grasp_center_world = (T_World_Base @ np.append(mid_target_grasp_center_base, 1.0))[:3]
+                            print(f"  Mid-Approach 目标抓取中心世界坐标: {np.round(mid_target_grasp_center_world, 4)}")
+                            print(f"  Mid-Approach 后估计夹爪中心世界坐标: {np.round(estimated_mid_tcp_center_world, 4)}")
+                            print(
+                                f"  Mid-Approach 后估计夹爪中心到目标抓取中心距离: "
+                                f"{np.linalg.norm(estimated_mid_tcp_center_world - mid_target_grasp_center_world):.4f} m"
+                            )
+                            if ENABLE_ADAPTIVE_FINAL_TARGET_CORRECTION:
+                                T_Base_World = np.linalg.inv(T_World_Base)
+                                estimated_mid_tcp_center_base = (T_Base_World @ np.append(estimated_mid_tcp_center_world, 1.0))[:3]
+                                raw_correction_base = mid_target_grasp_center_base - estimated_mid_tcp_center_base
+                                raw_correction_local = final_target_grasp_T_Base[:3, :3].T @ raw_correction_base
+                                scaled_correction_local = raw_correction_local * ADAPTIVE_FINAL_CORRECTION_GAIN
+                                adaptive_final_correction_local = np.clip(
+                                    scaled_correction_local,
+                                    -ADAPTIVE_FINAL_CORRECTION_CLIP_LOCAL,
+                                    ADAPTIVE_FINAL_CORRECTION_CLIP_LOCAL,
+                                )
+                                print(
+                                    "  Mid-Approach 自适应修正 (Tool Frame): "
+                                    f"raw={np.round(raw_correction_local, 4)}, "
+                                    f"scaled={np.round(scaled_correction_local, 4)}, "
+                                    f"clipped={np.round(adaptive_final_correction_local, 4)}"
+                                )
+                            else:
+                                print("  REALMAN_ENABLE_ADAPTIVE_FINAL_TARGET_CORRECTION 未启用，跳过 Mid-Approach 自适应修正。")
+                        if mid_approach_result["position_error"] is not None:
+                            print(f"  Mid-Approach Link7 位置闭环最终误差: {mid_approach_result['position_error']:.4f} m")
+                        if mid_approach_result["move_error_stats"] is not None:
+                            print(
+                                f"  Mid-Approach 最终关节误差: "
+                                f"max_abs={mid_approach_result['move_error_stats']['max_abs']:.4f}, "
+                                f"l2={mid_approach_result['move_error_stats']['l2']:.4f}"
+                            )
+                        if not mid_approach_result["converged"]:
+                            print("  警告: Mid-Approach 未在阈值内收敛，Final Approach 风险较高。")
+                    except Exception as mid_debug_err:
+                        print(f"  获取 Mid-Approach 后调试信息时出错: {mid_debug_err}")
                 else:
-                    print("错误: Approach IK 失败，无法抓取。")
+                    print("错误: Mid-Approach 位置闭环失败，无法抓取。")
+                    return
 
                 # ===================================================================
-                # 阶段 2.3: Close Gripper (闭合夹爪)
+                # 阶段 2.3: Pre-Close (靠近后先收一点夹爪)
                 # ===================================================================
-                print("\\n>>> 阶段 2.3: Close Gripper (闭合夹爪)...")
+                print("\\n>>> 阶段 2.3: Pre-Close (接近后先半闭夹爪)...")
+                current_arm_qpos = agent_left.robot.get_qpos()[0, :7]
+                smooth_move_to_qpos(
+                    env,
+                    current_arm_qpos,
+                    GRIPPER_PRE_CLOSE_VAL,
+                    num_steps=25,
+                    settle_steps=60,
+                    qpos_tolerance=0.01,
+                    log_prefix="Pre-Close",
+                )
+                print(f"  Pre-Close 完成，夹爪值: {GRIPPER_PRE_CLOSE_VAL:.4f}")
+
+                # ===================================================================
+                # 阶段 2.4: Final Approach (最后短程下降到抓取位姿)
+                # ===================================================================
+                print("\\n>>> 阶段 2.4: Final Approach (最后短程下降到抓取点)...")
+                if ENABLE_ADAPTIVE_FINAL_TARGET_CORRECTION and np.linalg.norm(adaptive_final_correction_local) > 1e-6:
+                    adaptive_final_correction_base = final_target_grasp_T_Base[:3, :3] @ adaptive_final_correction_local
+                    final_target_grasp_T_Base[:3, 3] = final_target_grasp_T_Base[:3, 3] + adaptive_final_correction_base
+                    final_target_link7_T_Base = np.array(final_target_grasp_T_Base, copy=True)
+                    final_target_link7_T_Base[:3, 3] = final_target_link7_T_Base[:3, 3] - final_target_link7_T_Base[:3, :3] @ LINK7_TCP_OFFSET_LOCAL
+                    final_target_pose_base_sapien = matrix_to_sapien_pose(final_target_link7_T_Base)
+                    final_grasp_p_world = (T_World_Base @ np.append(final_target_grasp_T_Base[:3, 3], 1.0))[:3]
+                    print(
+                        "  应用基于 Mid-Approach 的自适应末端修正: "
+                        f"local={np.round(adaptive_final_correction_local, 4)}, "
+                        f"base_delta={np.round(adaptive_final_correction_base, 4)}"
+                    )
+                    print(f"  修正后 Final grasp center (Base): {np.round(final_target_grasp_T_Base[:3, 3], 4)}")
+                    print(f"  修正后 Final grasp center (World): {np.round(final_grasp_p_world, 4)}")
+                else:
+                    print("  未应用自适应末端修正，沿当前抓取目标直接执行 Final Approach。")
+
+                if final_target_pose_base_sapien is None:
+                    print("错误: Final Approach 的目标姿态无效，无法抓取。")
+                    return
+                final_approach_result = move_link7_pose_with_refinement(
+                    env=env,
+                    agent_left=agent_left,
+                    target_pose_base=final_target_pose_base_sapien,
+                    gripper_val=GRIPPER_PRE_CLOSE_VAL,
+                    urdf_path=urdf_path_for_ik,
+                    ee_link_name=ee_link_name,
+                    all_sapien_joint_names=all_sapien_joint_names,
+                    device=device,
+                    dtype=dtype,
+                    num_steps=30,
+                    settle_steps=90,
+                    qpos_tolerance=0.01,
+                    log_prefix="Final-Approach",
+                    max_iters=FINAL_APPROACH_REFINEMENT_MAX_ITERS,
+                    position_tolerance=FINAL_APPROACH_POSITION_TOL,
+                    correction_gain=FINAL_APPROACH_CORRECTION_GAIN,
+                    max_step=FINAL_APPROACH_MAX_STEP,
+                )
+
+                if final_approach_result["success"]:
+                    print("Final Approach 移动完成。")
+                    abort_after_approach = False
+                    approach_move_error_stats = final_approach_result["move_error_stats"]
+                    final_target_pose_base_sapien = final_approach_result["target_pose_base"]
+                    T_World_Base_current = get_robot_base_transform(agent_left)
+                    final_link7_target_world = final_approach_result["target_link7_world"]
+                    if final_target_pose_base_sapien is not None:
+                        final_target_link7_T_Base = pose_to_transformation_matrix(
+                            final_target_pose_base_sapien.p,
+                            final_target_pose_base_sapien.q,
+                        )
+                        final_target_grasp_T_Base = np.array(final_target_link7_T_Base, copy=True)
+                        final_target_grasp_T_Base[:3, 3] = (
+                            final_target_link7_T_Base[:3, 3]
+                            + final_target_link7_T_Base[:3, :3] @ LINK7_TCP_OFFSET_LOCAL
+                        )
+                        final_grasp_p_world = (
+                            T_World_Base_current @ np.append(final_target_grasp_T_Base[:3, 3], 1.0)
+                        )[:3]
+                    try:
+                        ee_pose_world = agent_left.tcp.pose if hasattr(agent_left, "tcp") else agent_left.ee_link.pose
+                        ee_pos_world = ee_pose_world.p
+                        if hasattr(ee_pos_world, 'cpu'):
+                            ee_pos_world = ee_pos_world.cpu().numpy()
+                        ee_pos_world = np.asarray(ee_pos_world)
+                        if ee_pos_world.ndim > 1:
+                            ee_pos_world = ee_pos_world.squeeze(0)
+                        print(f"  Approach 后末端世界坐标: {np.round(ee_pos_world, 4)}")
+                        if final_link7_target_world is not None:
+                            print(f"  Approach 目标 Link7 世界坐标: {np.round(final_link7_target_world, 4)}")
+                            print(f"  Approach 后 Link7 到目标距离: {np.linalg.norm(ee_pos_world - final_link7_target_world):.4f} m")
+                        estimated_tcp_center_to_target = None
+                        estimated_tcp_center_world = link7_pose_to_estimated_tcp_center_world(ee_pose_world)
+                        if estimated_tcp_center_world is not None:
+                            print(f"  Approach 后估计夹爪中心世界坐标: {np.round(estimated_tcp_center_world, 4)}")
+                            estimated_tcp_center_to_target = float(np.linalg.norm(estimated_tcp_center_world - final_grasp_p_world))
+                            print(f"  Approach 后估计夹爪中心到目标抓取点距离: {estimated_tcp_center_to_target:.4f} m")
+                        print(f"  Approach 目标抓取点世界坐标: {np.round(final_grasp_p_world, 4)}")
+                        print(f"  Approach 后末端到目标抓取点距离: {np.linalg.norm(ee_pos_world - final_grasp_p_world):.4f} m")
+                        banana_world_pos = actor_position_to_numpy(getattr(env, 'banana', None))
+                        banana_displacement = None
+                        if banana_world_pos is not None:
+                            print(f"  Approach 后末端到 Banana GT 距离: {np.linalg.norm(ee_pos_world - banana_world_pos):.4f} m")
+                            if estimated_tcp_center_world is not None:
+                                print(f"  Approach 后估计夹爪中心到 Banana GT 距离: {np.linalg.norm(estimated_tcp_center_world - banana_world_pos):.4f} m")
+                            if banana_pose_before_execution is not None:
+                                banana_displacement = float(np.linalg.norm(banana_world_pos - banana_pose_before_execution))
+                                print(f"  Approach 后 Banana 位移量: {banana_displacement:.4f} m")
+                        if approach_move_error_stats is not None:
+                            print(
+                                f"  Approach 最终关节误差: "
+                                f"max_abs={approach_move_error_stats['max_abs']:.4f}, l2={approach_move_error_stats['l2']:.4f}"
+                            )
+                            if approach_move_error_stats["max_abs"] > APPROACH_ABORT_MAX_QPOS_ERROR:
+                                print(
+                                    f"  警告: Approach 关节误差过大 "
+                                    f"({approach_move_error_stats['max_abs']:.4f} > {APPROACH_ABORT_MAX_QPOS_ERROR:.4f})，"
+                                    "中止后续闭夹爪/抬起。"
+                                )
+                                abort_after_approach = True
+                        if final_approach_result["position_error"] is not None:
+                            print(
+                                f"  Final-Approach Link7 位置闭环最终误差: "
+                                f"{final_approach_result['position_error']:.4f} m"
+                            )
+                        if not final_approach_result["converged"]:
+                            print(
+                                f"  警告: Final-Approach 未在阈值 {FINAL_APPROACH_POSITION_TOL:.4f} m 内收敛，"
+                                "中止后续闭夹爪/抬起。"
+                            )
+                            abort_after_approach = True
+                        if estimated_tcp_center_to_target is not None and estimated_tcp_center_to_target > APPROACH_ABORT_TCP_DIST:
+                            print(
+                                f"  警告: 估计夹爪中心距离目标过大 "
+                                f"({estimated_tcp_center_to_target:.4f} > {APPROACH_ABORT_TCP_DIST:.4f})，"
+                                "中止后续闭夹爪/抬起。"
+                            )
+                            abort_after_approach = True
+                        if banana_displacement is not None and banana_displacement > APPROACH_ABORT_OBJECT_DISPLACEMENT:
+                            print(
+                                f"  警告: Banana 在 Approach 阶段发生异常位移 "
+                                f"({banana_displacement:.4f} > {APPROACH_ABORT_OBJECT_DISPLACEMENT:.4f})，"
+                                "中止后续闭夹爪/抬起。"
+                            )
+                            abort_after_approach = True
+                    except Exception as ee_debug_err:
+                        print(f"  获取 Approach 后末端位姿时出错: {ee_debug_err}")
+                        abort_after_approach = True
+                    time.sleep(0.2)
+                else:
+                    print("错误: Final Approach 位置闭环失败，无法抓取。")
+                    return
+
+                if abort_after_approach:
+                    print("Approach 未达到安全抓取条件，本轮抓取提前结束。")
+                    return
+
+                # ===================================================================
+                # 阶段 2.5: Close Gripper (闭合夹爪)
+                # ===================================================================
+                print("\\n>>> 阶段 2.5: Close Gripper (闭合夹爪)...")
+                banana_pose_before_close = actor_position_to_numpy(getattr(env, "banana", None))
+                if banana_pose_before_close is not None:
+                    print(f"  闭夹爪前 Banana Pose (GT): {banana_pose_before_close}")
                 # 保持当前手臂位置，只改变夹爪值为 -0.01 (闭合)
                 current_arm_qpos = agent_left.robot.get_qpos()[0, :7]
-                smooth_move_to_qpos(env, current_arm_qpos, -0.01, num_steps=30)
+                smooth_move_to_qpos(
+                    env,
+                    current_arm_qpos,
+                    -0.01,
+                    num_steps=30,
+                    settle_steps=80,
+                    qpos_tolerance=0.01,
+                    log_prefix="Close-Gripper",
+                )
                 print("夹爪闭合完成。")
+                try:
+                    grasping_state = agent_left.is_grasping(env.banana)
+                    if hasattr(grasping_state, "cpu"):
+                        grasping_state = grasping_state.cpu().numpy()
+                    print(f"  is_grasping(env.banana): {grasping_state}")
+                except Exception as grasp_check_err:
+                    print(f"  检查 is_grasping 时出错: {grasp_check_err}")
                 time.sleep(0.5) 
 
                 # ===================================================================
-                # 阶段 2.4: Lift (抬起物体)
+                # 阶段 2.6: Lift (抬起物体)
                 # ===================================================================
-                print("\\n>>> 阶段 2.4: Lift (抬起物体)...")
+                print("\\n>>> 阶段 2.6: Lift (抬起物体)...")
                 lift_height = 0.20 # 抬起 20 cm
                 lift_pos = target_grasp_pose_base_sapien.p + np.array([0, 0, lift_height])
                 lift_pose = sapien.Pose(p=lift_pos, q=target_grasp_pose_base_sapien.q)
@@ -1500,8 +2347,21 @@ def test_set_pose_and_capture():
                 if ik_success_lift and ik_result_lift is not None:
                     print("Lift IK 成功，开始平滑抬起...")
                     # 移动，夹爪保持闭合 (-0.01)
-                    smooth_move_to_qpos(env, ik_result_lift, -0.01, num_steps=60)
+                    smooth_move_to_qpos(
+                        env,
+                        ik_result_lift,
+                        -0.01,
+                        num_steps=80,
+                        settle_steps=120,
+                        qpos_tolerance=0.01,
+                        log_prefix="Lift",
+                    )
                     print("抬起动作完成。")
+                    banana_pose_after_lift = actor_position_to_numpy(getattr(env, "banana", None))
+                    if banana_pose_after_lift is not None:
+                        print(f"  抬起后 Banana Pose (GT): {banana_pose_after_lift}")
+                        if banana_pose_before_close is not None:
+                            print(f"  Banana Z 变化量: {banana_pose_after_lift[2] - banana_pose_before_close[2]:.4f} m")
                 else:
                     print("错误: Lift IK 失败。")
 
@@ -1528,14 +2388,17 @@ def test_set_pose_and_capture():
         # --- 清理结束 --- 
         
         # --- 添加最终的持续渲染循环 --- 
-        print("\\n" + "="*30 + " 所有阶段完成，进入持续渲染循环 " + "="*30)
-        print("按 Ctrl+C 退出。")
-        try:
-            while True:
-                env.render()
-                time.sleep(0.01)
-        except KeyboardInterrupt:
-            print("\\n接收到 Ctrl+C，退出渲染循环。")
+        if KEEP_FINAL_RENDER_LOOP:
+            print("\\n" + "="*30 + " 所有阶段完成，进入持续渲染循环 " + "="*30)
+            print("按 Ctrl+C 退出。")
+            try:
+                while True:
+                    env.render()
+                    time.sleep(0.01)
+            except KeyboardInterrupt:
+                print("\\n接收到 Ctrl+C，退出渲染循环。")
+        else:
+            print("\\n所有阶段完成，REALMAN_KEEP_RENDER_LOOP 未启用，程序将直接结束。")
         # --- 渲染循环结束 ---
 
     except Exception as e:

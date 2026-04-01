@@ -7,6 +7,7 @@ import cv2 # 用于可能的图像加载
 import torch
 import sys
 import os
+import copy
 
 # 尝试导入 GraspNet 相关模块
 try:
@@ -298,74 +299,143 @@ def get_grasp_poses_from_graspnet(rgb_image_path, points_np, intrinsics_matrix, 
         print("返回虚拟位姿")
         return [np.eye(4)]
 
+def _ensure_homogeneous_transform(matrix, name="transform"):
+    """Normalize a 3x4/4x4 transform matrix to homogeneous 4x4 form."""
+    if matrix is None:
+        return None
+
+    if hasattr(matrix, "cpu"):
+        matrix = matrix.cpu().numpy()
+
+    matrix = np.asarray(matrix, dtype=np.float64)
+    if matrix.ndim == 3 and matrix.shape[0] == 1:
+        matrix = matrix.squeeze(0)
+
+    if matrix.shape == (4, 4):
+        return matrix
+
+    if matrix.shape == (3, 4):
+        homogeneous = np.eye(4, dtype=np.float64)
+        homogeneous[:3, :4] = matrix
+        return homogeneous
+
+    raise ValueError(f"{name} 形状无效，期望 (3, 4) 或 (4, 4)，实际为 {matrix.shape}")
+
+
+def _opencv_to_opengl_camera_transform():
+    """Convert OpenCV camera coordinates to OpenGL camera coordinates."""
+    transform = np.eye(4, dtype=np.float64)
+    transform[1, 1] = -1.0
+    transform[2, 2] = -1.0
+    return transform
+
+
+def get_camera_pose_candidates_in_base(agent, camera_link_name="camera_link", extrinsic_cv=None, cam2world_gl=None):
+    """Build multiple candidate T_Base_Cam transforms from available metadata."""
+    candidates = {}
+
+    try:
+        base_pose = agent.robot.pose
+        p_base = base_pose.p
+        q_base = base_pose.q
+        if hasattr(p_base, 'cpu'):
+            p_base = p_base.cpu().numpy()
+        if hasattr(q_base, 'cpu'):
+            q_base = q_base.cpu().numpy()
+        if p_base.ndim > 1:
+            p_base = p_base.squeeze(0)
+        if q_base.ndim > 1:
+            q_base = q_base.squeeze(0)
+        T_World_Base = pose_to_transformation_matrix(p_base, q_base)
+        T_Base_World = np.linalg.inv(T_World_Base)
+    except Exception as e:
+        print(f"错误: 获取机器人基座位姿失败，无法构建相机位姿候选: {e}")
+        return candidates
+
+    if extrinsic_cv is not None:
+        try:
+            T_Cam_World = _ensure_homogeneous_transform(extrinsic_cv, name="extrinsic_cv")
+            T_World_Cam_from_extr = np.linalg.inv(T_Cam_World)
+            candidates["extrinsic_cv"] = T_Base_World @ T_World_Cam_from_extr
+        except Exception as e:
+            print(f"警告: 使用 extrinsic_cv 构建 T_Base_Cam 候选失败: {e}")
+
+    if cam2world_gl is not None:
+        try:
+            T_World_CamGL = _ensure_homogeneous_transform(cam2world_gl, name="cam2world_gl")
+            T_CamGL_CamCV = _opencv_to_opengl_camera_transform()
+            T_World_CamCV_from_gl = T_World_CamGL @ T_CamGL_CamCV
+            candidates["cam2world_gl"] = T_Base_World @ T_World_CamCV_from_gl
+        except Exception as e:
+            print(f"警告: 使用 cam2world_gl 构建 T_Base_Cam 候选失败: {e}")
+
+    try:
+        links = agent.robot.get_links()
+        for link in links:
+            if link.name != camera_link_name:
+                continue
+            link_pose = link.pose
+            p_link = link_pose.p
+            q_link = link_pose.q
+            if hasattr(p_link, 'cpu'):
+                p_link = p_link.cpu().numpy()
+            if hasattr(q_link, 'cpu'):
+                q_link = q_link.cpu().numpy()
+            if p_link.ndim > 1:
+                p_link = p_link.squeeze(0)
+            if q_link.ndim > 1:
+                q_link = q_link.squeeze(0)
+            T_World_Link = pose_to_transformation_matrix(p_link, q_link)
+            T_Link_cvCam_assumed = np.array([
+                [ 0.,  0.,  1.,  0.],
+                [-1.,  0.,  0.,  0.],
+                [ 0., -1.,  0.,  0.],
+                [ 0.,  0.,  0.,  1.]
+            ])
+            T_World_Cam_fallback = T_World_Link @ T_Link_cvCam_assumed
+            candidates["camera_link_assumed"] = T_Base_World @ T_World_Cam_fallback
+            break
+    except Exception as e:
+        print(f"警告: 构建 camera_link_assumed 候选失败: {e}")
+
+    return candidates
+
+
 # --- 坐标变换：获取相机在基座标系下的位姿 ---
-def get_camera_pose_in_base(agent, camera_link_name="camera_link"):
+def get_camera_pose_in_base(agent, camera_link_name="camera_link", extrinsic_cv=None, cam2world_gl=None):
     """
     计算手部相机相对于机器人基座的位姿 (T_Base_Cam)。
-    依赖于 agent.robot.pose 和 camera_link.pose。
+    默认优先级: extrinsic_cv -> cam2world_gl -> camera_link 硬编码估计。
 
     Args:
         agent: SAPIEN agent 对象 (例如 env.agent.agents[0])。
         camera_link_name (str): 相机所在的 link 名称。
+        extrinsic_cv (np.ndarray | None): OpenCV 外参，约定为 T_Cam_World。
+        cam2world_gl (np.ndarray | None): OpenGL 相机位姿，约定为 T_World_CamGL。
 
     Returns:
         np.ndarray | None: 4x4 矩阵 T_Base_Cam，如果失败则为 None。
     """
-    T_World_Base = None
-    T_World_Link = None
-    T_Base_Cam = None
-
     try:
-        # 1. 获取基座世界位姿 T_World_Base
-        base_pose = agent.robot.pose
-        p_base = base_pose.p
-        q_base = base_pose.q
-        if hasattr(p_base, 'cpu'): p_base = p_base.cpu().numpy()
-        if hasattr(q_base, 'cpu'): q_base = q_base.cpu().numpy()
-        if p_base.ndim > 1: p_base = p_base.squeeze(0)
-        if q_base.ndim > 1: q_base = q_base.squeeze(0)
-        T_World_Base = pose_to_transformation_matrix(p_base, q_base)
-        T_Base_World = np.linalg.inv(T_World_Base) # 计算逆矩阵 T_Base_World
-
-        # 2. 获取 camera_link 的世界位姿 T_World_Link
-        links = agent.robot.get_links()
-        camera_link_found = False
-        for link in links:
-            if link.name == camera_link_name:
-                link_pose = link.pose
-                p_link = link_pose.p
-                q_link = link_pose.q
-                if hasattr(p_link, 'cpu'): p_link = p_link.cpu().numpy()
-                if hasattr(q_link, 'cpu'): q_link = q_link.cpu().numpy()
-                if p_link.ndim > 1: p_link = p_link.squeeze(0)
-                if q_link.ndim > 1: q_link = q_link.squeeze(0)
-                T_World_Link = pose_to_transformation_matrix(p_link, q_link)
-                camera_link_found = True
-                break
-        if not camera_link_found:
-             print(f"错误: 未找到 Link '{camera_link_name}'")
-             return None
-
-        # 3. 假设相机相对于 Link 的固定变换 T_Link_cvCam
-        #    (与 coordinate_transformation_tutorial.md 中的假设一致)
-        T_Link_cvCam_assumed = np.array([
-            [ 0.,  0.,  1.,  0.], # Link X = Cam Z
-            [-1.,  0.,  0.,  0.], # Link Y = -Cam X
-            [ 0., -1.,  0.,  0.], # Link Z = -Cam Y
-            [ 0.,  0.,  0.,  1.]
-        ])
-
-        # 4. 计算 T_World_Cam = T_World_Link @ T_Link_cvCam_assumed
-        T_World_Cam = T_World_Link @ T_Link_cvCam_assumed
-
-        # 5. 计算 T_Base_Cam = T_Base_World @ T_World_Cam
-        T_Base_Cam = T_Base_World @ T_World_Cam
-
-        print(f"计算得到 T_Base_Cam:\n{np.round(T_Base_Cam, 3)}")
-        return T_Base_Cam
+        candidates = get_camera_pose_candidates_in_base(
+            agent,
+            camera_link_name=camera_link_name,
+            extrinsic_cv=extrinsic_cv,
+            cam2world_gl=cam2world_gl,
+        )
+        for candidate_name in ("extrinsic_cv", "cam2world_gl", "camera_link_assumed"):
+            if candidate_name in candidates:
+                print(f"使用 {candidate_name} 计算 T_Base_Cam。")
+                print(f"计算得到 T_Base_Cam:\n{np.round(candidates[candidate_name], 3)}")
+                return candidates[candidate_name]
+        print("错误: 未能构建任何可用的 T_Base_Cam 候选。")
+        return None
 
     except np.linalg.LinAlgError:
         print("错误: 计算相机位姿时发生矩阵错误 (如求逆失败)。")
+        return None
+    except ValueError as e:
+        print(f"错误: 计算相机位姿时收到无效矩阵: {e}")
         return None
     except Exception as e:
         import traceback
@@ -374,7 +444,28 @@ def get_camera_pose_in_base(agent, camera_link_name="camera_link"):
         return None
 
 # --- 可视化：使用 Open3D 绘制点云和抓取位姿 ---
-def visualize_grasps(pcd, grasp_poses_or_group, intrinsics_matrix=None, T_World_Cam=None, output_filename="grasp_visualization.png", width=800, height=600, max_grasps=10):
+def _grasp_poses_to_matrix_list(grasp_poses_or_group, max_grasps=10):
+    """Normalize grasp inputs into a list of 4x4 matrices for export/debug use."""
+    if GRASPNET_AVAILABLE and isinstance(grasp_poses_or_group, GraspGroup):
+        return graspgroup_to_matrices(grasp_poses_or_group, max_grasps=max_grasps)
+    if isinstance(grasp_poses_or_group, list):
+        return grasp_poses_or_group[:max_grasps]
+    if isinstance(grasp_poses_or_group, np.ndarray) and grasp_poses_or_group.shape == (4, 4):
+        return [grasp_poses_or_group]
+    return []
+
+
+def visualize_grasps(
+    pcd,
+    grasp_poses_or_group,
+    intrinsics_matrix=None,
+    T_World_Cam=None,
+    output_filename="grasp_visualization.png",
+    width=800,
+    height=600,
+    max_grasps=10,
+    show_window=True,
+):
     """
     使用 Open3D 在新弹窗中可视化点云和预测的抓取位姿。
     
@@ -383,12 +474,13 @@ def visualize_grasps(pcd, grasp_poses_or_group, intrinsics_matrix=None, T_World_
         grasp_poses_or_group: GraspGroup 对象 或 4x4 抓取位姿矩阵列表 (相机坐标系)。
         intrinsics_matrix (np.ndarray, optional): 3x3 相机内参矩阵 (未使用，保留接口兼容性)。
         T_World_Cam (np.ndarray, optional): 相机到世界的变换 (未使用，保留接口兼容性)。
-        output_filename (str): 保存的文件名 (未使用，保留接口兼容性)。
+        output_filename (str): 保存的截图文件名。若截图失败，会回退导出 `.ply/.npz` 调试工件。
         width (int): 窗口宽度。
         height (int): 窗口高度。
         max_grasps (int): 最多显示的抓取位姿数量。
+        show_window (bool): 是否弹出交互式窗口。False 时尝试后台渲染并保存截图。
     """
-    print(f"--- 开始生成 Open3D 可视化 (新弹窗) ---")
+    print(f"--- 开始生成 Open3D 抓取可视化 ---")
     if pcd is None or not pcd.has_points():
         print("错误: 点云为空，无法可视化。")
         return
@@ -409,8 +501,11 @@ def visualize_grasps(pcd, grasp_poses_or_group, intrinsics_matrix=None, T_World_
     geometries.append(camera_frame)
     print("  已添加相机坐标系原点 (大坐标轴)")
     
-    # 添加点云
-    geometries.append(pcd)
+    # 添加点云，显式上色避免黑底/黑屏时难以辨认
+    pcd_vis = copy.deepcopy(pcd)
+    if not pcd_vis.has_colors():
+        pcd_vis.paint_uniform_color([0.25, 0.25, 0.25])
+    geometries.append(pcd_vis)
     
     # 处理抓取位姿
     grasp_count = 0
@@ -456,25 +551,85 @@ def visualize_grasps(pcd, grasp_poses_or_group, intrinsics_matrix=None, T_World_
             pos = T_cam_grasp[:3, 3]
             print(f"  抓取位姿 {i+1}: 位置=[{pos[0]:.3f}, {pos[1]:.3f}, {pos[2]:.3f}]")
 
-    # 使用 draw_geometries 在新弹窗中显示
-    print(f"  显示 {len(geometries)} 个几何体 (1 个相机坐标系 + 1 个点云 + {grasp_count} 个抓取)")
-    print("  请在弹出的 Open3D 窗口中查看可视化结果:")
-    print("    - 大坐标轴 = 相机坐标系原点")
-    if GRASPNET_AVAILABLE and isinstance(grasp_poses_or_group, GraspGroup):
-        print("    - 红色夹爪 = GraspNet 预测的抓取位姿")
-    else:
-        print("    - 小坐标轴 = 抓取位姿")
-    print("    - 点云 = 场景深度数据")
-    print("  关闭窗口后程序将继续...")
-    o3d.visualization.draw_geometries(
-        geometries,
-        window_name="GraspNet 抓取位姿可视化 (相机坐标系)",
-        width=width,
-        height=height,
-        left=50,
-        top=50
-    )
-    print("  可视化窗口已关闭。")
+    print(f"  可视化几何体数量: {len(geometries)} (1 个相机坐标系 + 1 个点云 + {grasp_count} 个抓取)")
+
+    snapshot_saved = False
+    if output_filename:
+        output_filename = os.path.abspath(output_filename)
+        os.makedirs(os.path.dirname(output_filename), exist_ok=True)
+
+    try:
+        vis = o3d.visualization.Visualizer()
+        vis.create_window(
+            window_name="GraspNet 抓取位姿可视化 (相机坐标系)",
+            width=width,
+            height=height,
+            left=50,
+            top=50,
+            visible=show_window,
+        )
+        for geom in geometries:
+            vis.add_geometry(geom, reset_bounding_box=True)
+        vis.reset_view_point(True)
+        view_control = vis.get_view_control()
+        if view_control is not None and pcd.has_points():
+            bbox = pcd.get_axis_aligned_bounding_box()
+            center = bbox.get_center()
+            extent = np.asarray(bbox.get_extent(), dtype=np.float64)
+            max_extent = max(float(np.max(extent)), 1e-3)
+            view_control.set_lookat(center)
+            view_control.set_up([0.0, -1.0, 0.0])
+            view_control.set_front([0.2, -0.3, -1.0])
+            zoom = float(np.clip(0.7 / max_extent, 0.25, 0.8))
+            view_control.set_zoom(zoom)
+        render_option = vis.get_render_option()
+        if render_option is not None:
+            render_option.background_color = np.asarray([0.97, 0.97, 0.97])
+            render_option.point_size = 4.0
+        vis.poll_events()
+        vis.update_renderer()
+
+        if output_filename:
+            vis.capture_screen_image(output_filename, do_render=True)
+            snapshot_saved = os.path.exists(output_filename) and os.path.getsize(output_filename) > 0
+            if snapshot_saved:
+                print(f"  抓取可视化截图已保存至: {output_filename}")
+
+        if show_window:
+            print("  请在弹出的 Open3D 窗口中查看可视化结果:")
+            print("    - 大坐标轴 = 相机坐标系原点")
+            if GRASPNET_AVAILABLE and isinstance(grasp_poses_or_group, GraspGroup):
+                print("    - 红色夹爪 = GraspNet 预测的抓取位姿")
+            else:
+                print("    - 小坐标轴 = 抓取位姿")
+            print("    - 点云 = 场景深度数据")
+            print("  关闭窗口后程序将继续...")
+            vis.run()
+            print("  可视化窗口已关闭。")
+
+        vis.destroy_window()
+    except Exception as e:
+        print(f"  Open3D 渲染/截图失败: {e}")
+
+    if snapshot_saved:
+        return
+
+    if output_filename:
+        matrix_list = _grasp_poses_to_matrix_list(grasp_poses_or_group, max_grasps=max_grasps)
+        base_path, _ = os.path.splitext(output_filename)
+        pcd_path = base_path + ".ply"
+        npz_path = base_path + ".npz"
+        try:
+            o3d.io.write_point_cloud(pcd_path, pcd)
+            print(f"  回退导出点云工件至: {pcd_path}")
+        except Exception as pcd_err:
+            print(f"  回退导出点云失败: {pcd_err}")
+        try:
+            if matrix_list:
+                np.savez(npz_path, grasp_poses=np.stack(matrix_list, axis=0))
+                print(f"  回退导出抓取位姿工件至: {npz_path}")
+        except Exception as npz_err:
+            print(f"  回退导出抓取位姿失败: {npz_err}")
 
 # --- 将 GraspGroup 转换为 4x4 矩阵列表 ---
 def graspgroup_to_matrices(gg, max_grasps=10):
@@ -508,7 +663,21 @@ def graspgroup_to_matrices(gg, max_grasps=10):
     return matrices
 
 # --- 坐标变换：将相机系抓取位姿转换到基座标系 ---
-def transform_grasp_to_base(grasp_pose_cam, T_Base_Cam):
+def _normalize_vector(vec, fallback=None):
+    vec = np.asarray(vec, dtype=np.float64).reshape(3)
+    norm = np.linalg.norm(vec)
+    if norm < 1e-8:
+        if fallback is None:
+            raise ValueError("Cannot normalize near-zero vector without fallback.")
+        fallback = np.asarray(fallback, dtype=np.float64).reshape(3)
+        fallback_norm = np.linalg.norm(fallback)
+        if fallback_norm < 1e-8:
+            raise ValueError("Fallback vector is also near-zero.")
+        return fallback / fallback_norm
+    return vec / norm
+
+
+def transform_grasp_to_base(grasp_pose_cam, T_Base_Cam, verbose=True):
     """
     将相机坐标系下的抓取位姿转换到基座标系，并应用旋转修正以匹配机械臂末端坐标系。
     
@@ -516,7 +685,7 @@ def transform_grasp_to_base(grasp_pose_cam, T_Base_Cam):
     RealMan 机械臂末端定义: Z轴=接近方向
     
     因此需要将 GraspNet 的 X 轴对齐到机械臂的 Z 轴。
-    这通常需要绕 Y 轴旋转 -90 度 (即 [[0,0,-1], [0,1,0], [1,0,0]])
+    为保持右手系，这里使用绕 Y 轴旋转 +90 度，使 Tool Z = GraspNet X。
 
     Args:
         grasp_pose_cam (np.ndarray): 4x4 矩阵 T_Cam_Grasp。
@@ -533,19 +702,120 @@ def transform_grasp_to_base(grasp_pose_cam, T_Base_Cam):
     T_Base_Grasp_Raw = T_Base_Cam @ grasp_pose_cam
     
     # 2. 应用旋转修正 (X-forward -> Z-forward)
-    # 绕 Grasp 坐标系的 Y 轴旋转 -90 度
+    # 绕 Grasp 坐标系的 Y 轴旋转 +90 度，使 Tool Z = Raw X
     rotation_correction = np.array([
-        [ 0.,  0., -1.,  0.],
+        [ 0.,  0.,  1.,  0.],
         [ 0.,  1.,  0.,  0.],
-        [ 1.,  0.,  0.,  0.],
+        [-1.,  0.,  0.,  0.],
         [ 0.,  0.,  0.,  1.]
     ])
     
     # 右乘修正矩阵 (在当前 Grasp 坐标系下旋转)
     T_Base_Grasp = T_Base_Grasp_Raw @ rotation_correction
     
-    print(f"转换后的抓取位姿 T_Base_Grasp (已修正坐标系):\n{np.round(T_Base_Grasp, 3)}")
+    if verbose:
+        print(f"未经修正的抓取位姿 T_Base_Grasp_Raw:\n{np.round(T_Base_Grasp_Raw, 3)}")
+        print(f"原始 GraspNet 接近轴 (Base, Raw X): {np.round(T_Base_Grasp_Raw[:3, 0], 3)}")
+        print(f"修正后机械臂接近轴 (Base, Tool Z): {np.round(T_Base_Grasp[:3, 2], 3)}")
+        print(f"转换后的抓取位姿 T_Base_Grasp (已修正坐标系):\n{np.round(T_Base_Grasp, 3)}")
     return T_Base_Grasp
+
+
+def reorient_grasp_pose_topdown(
+    T_Base_Grasp,
+    world_down=np.array([0.0, 0.0, -1.0]),
+    preferred_horizontal_axis=None,
+    preferred_axis_role="tool_x",
+    verbose=True,
+):
+    """
+    将抓取位姿重定向为 top-down：
+    - Tool Z 强制对齐世界向下方向
+    - Tool Y (夹爪闭合方向) 尽量保留原抓取位姿在水平面的投影
+    """
+    if T_Base_Grasp is None or np.asarray(T_Base_Grasp).shape != (4, 4):
+        print("错误: 无效抓取位姿，无法执行 top-down 重定向。")
+        return None
+
+    world_down = _normalize_vector(world_down, fallback=np.array([0.0, 0.0, -1.0]))
+    preferred_axis_used = False
+    if preferred_horizontal_axis is not None:
+        preferred_horizontal_axis = _normalize_vector(
+            preferred_horizontal_axis - np.dot(preferred_horizontal_axis, world_down) * world_down,
+            fallback=np.array([1.0, 0.0, 0.0]),
+        )
+        if preferred_axis_role == "tool_y":
+            horizontal_closing = preferred_horizontal_axis
+            topdown_x = _normalize_vector(
+                np.cross(horizontal_closing, world_down),
+                fallback=np.array([1.0, 0.0, 0.0]),
+            )
+        else:
+            topdown_x = preferred_horizontal_axis
+            horizontal_closing = _normalize_vector(
+                np.cross(world_down, topdown_x),
+                fallback=np.array([0.0, 1.0, 0.0]),
+            )
+        preferred_axis_used = True
+    else:
+        original_y = _normalize_vector(T_Base_Grasp[:3, 1], fallback=np.array([0.0, 1.0, 0.0]))
+        horizontal_closing = original_y - np.dot(original_y, world_down) * world_down
+
+        if np.linalg.norm(horizontal_closing) < 1e-6:
+            original_x = _normalize_vector(T_Base_Grasp[:3, 0], fallback=np.array([1.0, 0.0, 0.0]))
+            horizontal_closing = original_x - np.dot(original_x, world_down) * world_down
+
+        horizontal_closing = _normalize_vector(horizontal_closing, fallback=np.array([0.0, 1.0, 0.0]))
+        topdown_x = _normalize_vector(np.cross(horizontal_closing, world_down), fallback=np.array([1.0, 0.0, 0.0]))
+
+    T_topdown = np.array(T_Base_Grasp, copy=True)
+    T_topdown[:3, :3] = np.column_stack([topdown_x, horizontal_closing, world_down])
+
+    if verbose:
+        original_tool_z = _normalize_vector(T_Base_Grasp[:3, 2], fallback=np.array([0.0, 0.0, -1.0]))
+        original_alignment = float(np.dot(original_tool_z, world_down))
+        print(f"应用 top-down 姿态修正: 原 Tool Z={np.round(original_tool_z, 3)}, 与世界向下对齐度={original_alignment:.3f}")
+        if preferred_axis_used:
+            if preferred_axis_role == "tool_y":
+                print(f"修正后 Tool X (与香蕉长轴垂直)={np.round(topdown_x, 3)}")
+                print(f"修正后 Tool Y (对齐香蕉长轴)={np.round(horizontal_closing, 3)}")
+            else:
+                print(f"修正后 Tool X (对齐香蕉长轴)={np.round(topdown_x, 3)}")
+                print(f"修正后 Tool Y (闭合方向, 与香蕉长轴垂直)={np.round(horizontal_closing, 3)}")
+        else:
+            print(f"修正后 Tool Y (闭合方向, 水平投影)={np.round(horizontal_closing, 3)}")
+        print(f"修正后 Tool Z (接近方向)={np.round(world_down, 3)}")
+        print(f"Top-down 抓取位姿 T_Base_Grasp:\n{np.round(T_topdown, 3)}")
+
+    return T_topdown
+
+
+def rotate_grasp_pose_about_tool_z(T_Base_Grasp, angle_deg, verbose=True):
+    """Apply a local roll around Tool Z to correct wrist/gripper visual alignment."""
+    if T_Base_Grasp is None or np.asarray(T_Base_Grasp).shape != (4, 4):
+        print("错误: 无效抓取位姿，无法绕 Tool Z 旋转。")
+        return None
+
+    angle_rad = np.deg2rad(float(angle_deg))
+    c = np.cos(angle_rad)
+    s = np.sin(angle_rad)
+    roll_correction = np.array([
+        [c, -s, 0.0, 0.0],
+        [s,  c, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ], dtype=np.float64)
+
+    T_rotated = np.array(T_Base_Grasp, copy=True) @ roll_correction
+
+    if verbose:
+        print(f"应用绕 Tool Z 的姿态校正: angle_deg={angle_deg:.1f}")
+        print(f"校正后 Tool X={np.round(T_rotated[:3, 0], 3)}")
+        print(f"校正后 Tool Y={np.round(T_rotated[:3, 1], 3)}")
+        print(f"校正后 Tool Z={np.round(T_rotated[:3, 2], 3)}")
+        print(f"绕 Tool Z 校正后的抓取位姿:\n{np.round(T_rotated, 3)}")
+
+    return T_rotated
 
 # --- 将 4x4 矩阵转换为 sapien.Pose ---
 def matrix_to_sapien_pose(matrix):
