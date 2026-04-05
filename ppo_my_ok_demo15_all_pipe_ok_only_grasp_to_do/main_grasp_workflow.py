@@ -8,10 +8,21 @@ import gymnasium as gym
 import time
 import sys
 import os
+from pathlib import Path
 import cv2 # 添加cv2库
 import open3d as o3d # 导入 open3d
 import torch # 确保导入 torch
 import sapien # 导入 sapien 用于创建标记点
+
+_THIS_FILE = Path(__file__).resolve()
+_THIS_FILE_DIR = _THIS_FILE.parent
+_PROJECT_ROOT = _THIS_FILE_DIR.parent
+_LOCAL_MS_ASSET_ROOT = _PROJECT_ROOT / ".maniskill"
+_LOCAL_YCB_ASSET_DIR = _LOCAL_MS_ASSET_ROOT / "data" / "assets" / "mani_skill2_ycb"
+
+if "MS_ASSET_DIR" not in os.environ and _LOCAL_YCB_ASSET_DIR.exists():
+    os.environ["MS_ASSET_DIR"] = str(_LOCAL_MS_ASSET_ROOT)
+
 from mani_skill.utils import common # 导入 common 以使用四元数工具
 from transforms3d.quaternions import quat2mat # 用于四元数转旋转矩阵
 import transforms3d.quaternions as tq # 新增导入
@@ -53,10 +64,9 @@ print(f"成功导入 run_perception: {run_perception}")
 # --- 新增结束 ---
 
 # --- 新增: 路径管理 ---
-from pathlib import Path
-_this_file = Path(__file__).resolve()
-_this_file_dir = _this_file.parent
-_project_root = _this_file_dir.parent # 修正: .parent.parent 错误, .parent 才是正确的项目根目录
+_this_file = _THIS_FILE
+_this_file_dir = _THIS_FILE_DIR
+_project_root = _PROJECT_ROOT
 
 ENABLE_GRASP_VIS = os.environ.get("REALMAN_ENABLE_GRASP_VIS", "0") == "1"
 SAVE_GRASP_VIS = os.environ.get("REALMAN_SAVE_GRASP_VIS", "1") == "1"

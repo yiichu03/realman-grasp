@@ -36,6 +36,9 @@ def _wait_or_kill_on_interrupt(process: subprocess.Popen, log_file, timeout: flo
 
 def main() -> int:
     script_dir = Path(__file__).resolve().parent
+    project_root = script_dir.parent
+    local_ms_asset_root = project_root / ".maniskill"
+    local_ycb_asset_dir = local_ms_asset_root / "data" / "assets" / "mani_skill2_ycb"
     logs_dir = script_dir / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
 
@@ -53,6 +56,11 @@ def main() -> int:
 
         child_env = os.environ.copy()
         child_env["PYTHONUNBUFFERED"] = "1"
+        if "MS_ASSET_DIR" not in child_env and local_ycb_asset_dir.exists():
+            child_env["MS_ASSET_DIR"] = str(local_ms_asset_root)
+            print(f"[runner] MS_ASSET_DIR: {local_ms_asset_root}")
+            log_file.write(f"[runner] MS_ASSET_DIR: {local_ms_asset_root}\n")
+            log_file.flush()
 
         process = subprocess.Popen(
             cmd,
